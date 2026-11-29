@@ -12,7 +12,7 @@ buildGoModule {
   pname = "nimbus";
   inherit src version;
 
-  vendorHash = "sha256-ipN84iXYaudmW6mTUCDkqEb35cGLanFZDujKNqsKPO4=";
+  vendorHash = "sha256-lKPoOp0DCL8b0qGx4HIxVLNJeqd5Qg34BuuTB6nr5Dw=";
 
   subPackages = [ "cmd/nimbus" ];
   env.CGO_ENABLED = 0;
