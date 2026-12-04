@@ -1371,7 +1371,14 @@ async function handleV1(
 		const release = narRoute ? await admitUpload(request, narRoute) : null;
 		try {
 			if (method === 'PUT' && segments.length === 3) {
-				const response = await handleUploadPath(request, env, ctx, canPush, token.sub ?? null);
+				const response = await handleUploadPath(
+					request,
+					env,
+					ctx,
+					canPush,
+					token.sub ?? null,
+					release
+				);
 				return isAtticClient(request) ? await atticUploadKind(response) : response;
 			} else if (method === 'POST' && segments[3] === 'chunks' && segments.length === 4) {
 				const manifest = await parseManifest();
@@ -1395,7 +1402,7 @@ async function handleV1(
 			) {
 				const manifest = await parseManifest();
 				if (manifest instanceof Response) return manifest;
-				return await handleCdcComplete(env, ctx, manifest);
+				return await handleCdcComplete(env, ctx, manifest, request.signal);
 			}
 			return errorResponse(404, 'Not found');
 		} finally {

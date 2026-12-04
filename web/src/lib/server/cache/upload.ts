@@ -15,7 +15,7 @@
 // lacks (pre-compressed, stored verbatim), and a stateless complete call
 // assembles the NAR from chunk references.
 
-import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
+import type { D1Database, D1PreparedStatement, R2ObjectBody } from '@cloudflare/workers-types';
 import { errorResponse, jsonResponse as json } from '../attic/http';
 import { FastCdcChunker, NAR_CHUNK_THRESHOLD, chunkBuffer } from './chunking';
 import {
@@ -27,7 +27,7 @@ import {
 	zstdDecompress,
 	type CompressionKind
 } from './compression';
-import { measure, uploadShape } from './latency';
+import { countRetry, measure, uploadShape } from './latency';
 import { withSpan } from './tracing';
 import { prefetchInOrder } from './prefetch';
 import { observeUploadChunk, type UploadChunk } from './upload-observation';
@@ -57,6 +57,7 @@ export const MAX_BUFFERED_SIZE = 15 * 1024 * 1024;
 const MAX_PREAMBLE_SIZE = 1024 * 1024;
 /** Upper bound on a single CDC chunk — matches the chunker's MAX_CHUNK. */
 const CDC_MAX_CHUNK = 16 * 1024 * 1024;
+const CDC_MAX_COMPRESSED_CHUNK = CDC_MAX_CHUNK + 1024 * 1024;
 /**
  * Serving a NAR costs one R2 subrequest per chunk against the invocation's
  * 10,000-subrequest budget (Workers Paid default; raiseable via
@@ -82,12 +83,14 @@ export const UPLOAD_SLOT_BYTES = 32 * 1024 * 1024;
 export const uploadMemory = new MemoryBudget(2 * UPLOAD_SLOT_BYTES, 8);
 const ADMISSION_WAIT_MS = 5_000;
 const STREAMED_ADMISSION_WAIT_MS = 30_000;
+const UPLOAD_STREAM_SLACK_BYTES = 1024 * 1024;
+const COMPLETION_READ_RETRY_MS = 15_000;
 
 /** Resident bytes of an upload body: raw plus compressed output (≤ raw) plus
  * stream slack for a buffered body of declared length, else a full slot. */
 export function uploadWeight(declared: number | null): number {
 	if (declared === null || declared > MAX_BUFFERED_SIZE) return UPLOAD_SLOT_BYTES;
-	return Math.min(UPLOAD_SLOT_BYTES, 2 * declared + 1024 * 1024);
+	return Math.min(UPLOAD_SLOT_BYTES, 2 * declared + UPLOAD_STREAM_SLACK_BYTES);
 }
 
 let prefetchBytes = 0;
@@ -743,7 +746,8 @@ export async function handleUploadPath(
 	env: Env,
 	ctx: ExecutionContext | undefined,
 	canPush: (cacheName: string) => boolean,
-	tokenSub: string | null = null
+	tokenSub: string | null = null,
+	admission?: UploadAdmission | null
 ): Promise<Response> {
 	// NAR info comes from a header, or as a JSON preamble before the NAR bytes.
 	// Either way the NAR itself stays a stream; nothing is buffered until the
@@ -806,6 +810,9 @@ export async function handleUploadPath(
 	// after the client proves possession by streaming the claimed bytes.
 	const existing = await tryLockNarProbed(env, info.nar_hash, probe);
 	if (existing) {
+		// Possession verification only streams bytes into a digest. Keep the
+		// active-request slot and release the budget for compression buffers.
+		admission?.shrink(UPLOAD_STREAM_SLACK_BYTES);
 		let denied: Response | null;
 		try {
 			denied = await verifyPossession(narBody, info.nar_hash);
@@ -1137,15 +1144,14 @@ async function verifyChunk(
 	hash: string,
 	ctx?: ExecutionContext
 ): Promise<{ compressed: Uint8Array; rawLength: number } | Response> {
-	const maxCompressed = CDC_MAX_CHUNK + 1024 * 1024;
-	if (Number(request.headers.get('content-length')) > maxCompressed) {
+	if (Number(request.headers.get('content-length')) > CDC_MAX_COMPRESSED_CHUNK) {
 		await request.body?.cancel().catch(() => {});
 		return errorResponse(413, 'Compressed chunk too large');
 	}
 	if (!request.body) return errorResponse(400, 'Empty chunk body');
 	const compressed = await withSpan(ctx, 'upload chunk read', () =>
 		measure('chunkRead', () =>
-			readAll(request.body!, maxCompressed, declaredLength(request) ?? undefined)
+			readAll(request.body!, CDC_MAX_COMPRESSED_CHUNK, declaredLength(request) ?? undefined)
 		)
 	);
 	if (!compressed) return errorResponse(413, 'Compressed chunk too large');
@@ -1198,7 +1204,9 @@ export async function handleCdcChunkPut(
 	if (verified instanceof Response) return verified;
 	// Verification dropped its raw buffer. Retain only compressed bytes and
 	// stream slack while D1/R2 persist them, keeping the active-request cap.
-	admission?.shrink(Math.min(UPLOAD_SLOT_BYTES, verified.compressed.byteLength + 1024 * 1024));
+	admission?.shrink(
+		Math.min(UPLOAD_SLOT_BYTES, verified.compressed.byteLength + UPLOAD_STREAM_SLACK_BYTES)
+	);
 	const existing = await lookup;
 	const { compressed, rawLength } = verified;
 	const proof = await issueChunkProof(env, cache, hash, rawLength);
@@ -1305,32 +1313,70 @@ async function repairChunk(
 }
 
 async function readCompletionChunk(
-	object: { body: unknown; size: number },
+	object: R2ObjectBody,
+	refetch: () => Promise<R2ObjectBody | null>,
 	chunk: UploadChunk,
-	ctx?: ExecutionContext,
-	signal?: AbortSignal
+	ctx: ExecutionContext | undefined,
+	signal: AbortSignal
 ): Promise<Uint8Array | null> {
-	return observeUploadChunk(
-		'body',
-		{ ...chunk, expectedBytes: object.size },
-		uploadMemoryState,
-		(onProgress) =>
-			withSpan(ctx, 'complete chunk read', () =>
-				measure('cdcRead', () =>
-					readAll(
-						object.body as ReadableStream<Uint8Array>,
-						CDC_MAX_CHUNK + 1024 * 1024,
-						object.size,
-						{
-							signal,
-							batch: true,
-							onProgress
+	const read = (source: R2ObjectBody, readSignal: AbortSignal) =>
+		observeUploadChunk(
+			'body',
+			{ ...chunk, expectedBytes: source.size },
+			uploadMemoryState,
+			(onProgress) =>
+				withSpan(ctx, 'complete chunk read', () =>
+					measure('cdcRead', async () => {
+						if (source.size <= 0 || source.size > CDC_MAX_COMPRESSED_CHUNK) return null;
+						const compressed = await readAll(
+							source.body as unknown as ReadableStream<Uint8Array>,
+							source.size,
+							source.size,
+							{ signal: readSignal, batch: true, onProgress }
+						);
+						if (compressed && compressed.byteLength < source.size) {
+							throw new Error('R2 chunk body ended before its reported size');
 						}
-					)
-				)
-			),
-		signal
+						return compressed;
+					})
+				),
+			readSignal
+		);
+	try {
+		return await read(object, signal);
+	} catch {
+		signal.throwIfAborted();
+		void object.body.cancel().catch(() => {});
+	}
+
+	// Give the same versioned object one fresh read before making the client
+	// replay all of completion. Bound both the fetch and the second body read.
+	countRetry();
+	const retrySignal = AbortSignal.any([signal, AbortSignal.timeout(COMPLETION_READ_RETRY_MS)]);
+	const pending = refetch();
+	let stopWaiting!: () => void;
+	const stopped = new Promise<undefined>((resolve) => {
+		stopWaiting = () => resolve(undefined);
+		retrySignal.addEventListener('abort', stopWaiting, { once: true });
+		if (retrySignal.aborted) stopWaiting();
+	});
+	const retry = await Promise.race([pending, stopped]).finally(() =>
+		retrySignal.removeEventListener('abort', stopWaiting)
 	);
+	if (retry === undefined) {
+		const cleanup = pending.then((late) => late?.body.cancel()).catch(() => {});
+		deferTo(ctx)?.(cleanup);
+		throw retrySignal.reason;
+	}
+	if (!retry) throw new Error('R2 chunk missing on retry');
+	try {
+		retrySignal.throwIfAborted();
+		// The reservation is based on the first object's size.
+		if (retry.size !== object.size) throw new Error('R2 chunk size changed on retry');
+		return await read(retry, retrySignal);
+	} finally {
+		void retry.body.cancel().catch(() => {});
+	}
 }
 
 /**
@@ -1343,7 +1389,8 @@ async function readCompletionChunk(
 export async function handleCdcComplete(
 	env: Env,
 	ctx: ExecutionContext | undefined,
-	body: CdcManifest
+	body: CdcManifest,
+	requestSignal?: AbortSignal
 ): Promise<Response> {
 	const denied = validateManifest(body);
 	if (denied) return denied;
@@ -1433,7 +1480,7 @@ export async function handleCdcComplete(
 
 	// A SHA-256 of the ordered bytes cannot be inferred from chunk hashes.
 	// Read and verify in order under the shared upload memory budget, with
-	// one optional body buffered ahead when a spare full slot is available.
+	// one optional body buffered ahead when its reservation fits.
 	// Only verification holds a WASM slot; network
 	// reads cannot monopolize it. Buffered bytes stay bounded regardless of NAR size.
 	// Storage outcomes map to the client's recovery paths: a chunk that
@@ -1452,6 +1499,9 @@ export async function handleCdcComplete(
 	let prefetchedChunks = 0;
 	let consuming = false;
 	const readAhead = new AbortController();
+	const signal = requestSignal
+		? AbortSignal.any([requestSignal, readAhead.signal])
+		: readAhead.signal;
 	let nextChunk = 0;
 	try {
 		const loads = prefetchInOrder(
@@ -1466,39 +1516,43 @@ export async function handleCdcComplete(
 				};
 				const row = lockedRows.get(`sha256:${chunk.hash}`)!;
 				const key = db.chunkKey(row);
-				try {
-					const object = key
-						? await observeUploadChunk('get', details, uploadMemoryState, () =>
+				const get = () =>
+					key
+						? observeUploadChunk('get', details, uploadMemoryState, () =>
 								withSpan(ctx, 'complete chunk get', () =>
 									withR2Retry(() => env.CACHE_BUCKET.get(key))
 								)
 							)
-						: null;
-					// Read ahead only while the consumer already owns its slot.
+						: Promise.resolve(null);
+				try {
+					signal.throwIfAborted();
+					const object = await get();
+					// The R2 size caps body reads. The validated chunk size caps
+					// decompression. Allow for readAll copying a short buffer and
+					// for stream slack in addition to the live JS buffers.
+					const fileBytes = Math.min(object?.size ?? 0, CDC_MAX_COMPRESSED_CHUNK);
+					const weight = fileBytes + Math.max(fileBytes, chunk.size) + UPLOAD_STREAM_SLACK_BYTES;
+					// Read ahead only while the consumer already owns its reservation.
 					// Speculation never queues for memory: two completions holding
-					// one slot each must not wait on each other's next chunk.
+					// reservations must not wait on each other's next chunk.
 					let release: UploadAdmission | undefined;
 					let compressed: Uint8Array | null | undefined;
-					if (
-						object &&
-						consuming &&
-						!readAhead.signal.aborted &&
-						uploadMemory.tryAcquire(UPLOAD_SLOT_BYTES)
-					) {
-						release = uploadReservation(UPLOAD_SLOT_BYTES, true);
+					if (object && consuming && !signal.aborted && uploadMemory.tryAcquire(weight)) {
+						release = uploadReservation(weight, true);
 						try {
 							compressed = await readCompletionChunk(
 								object,
+								get,
 								{ ...details, prefetched: true },
 								ctx,
-								readAhead.signal
+								signal
 							);
 						} catch (error) {
 							release();
 							throw error;
 						}
 					}
-					return { chunk, details, row, object, compressed, release };
+					return { chunk, details, row, object, compressed, release, weight, get };
 				} catch {
 					throw new AdmissionError('Chunk storage temporarily unavailable', 5);
 				}
@@ -1519,7 +1573,7 @@ export async function handleCdcComplete(
 			// Reserve before consuming the body. Admission is per chunk, so a
 			// large completion cannot reserve all memory while waiting on R2.
 			const release =
-				loaded.release ?? (await acquireUpload(UPLOAD_SLOT_BYTES, ADMISSION_WAIT_MS, 'completion'));
+				loaded.release ?? (await acquireUpload(loaded.weight, ADMISSION_WAIT_MS, 'completion'));
 			release.consume();
 			consuming = true;
 			let ok: boolean;
@@ -1531,7 +1585,13 @@ export async function handleCdcComplete(
 					compressed =
 						prefetched !== undefined
 							? prefetched
-							: await readCompletionChunk(object, { ...loaded.details, prefetched: false }, ctx);
+							: await readCompletionChunk(
+									object,
+									loaded.get,
+									{ ...loaded.details, prefetched: false },
+									ctx,
+									signal
+								);
 					compressedBytes += compressed?.byteLength ?? 0;
 				} catch {
 					throw new AdmissionError('Chunk storage temporarily unavailable', 5);

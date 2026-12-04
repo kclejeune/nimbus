@@ -7,8 +7,10 @@ import {
 	admitUpload,
 	handleCdcChunkPut,
 	handleCdcComplete,
+	handleUploadPath,
 	UPLOAD_SLOT_BYTES,
 	uploadMemory,
+	uploadWeight,
 	type CdcManifest
 } from './upload';
 
@@ -22,6 +24,7 @@ function deferred<T>() {
 const hashOf = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const chunkRequest = (body: BodyInit) =>
 	new Request('https://cache.test/chunk', { method: 'PUT', body, duplex: 'half' } as RequestInit);
+const fixtureChunkWeight = 1024 * 1024 + 6;
 let fixture: ReturnType<typeof testDatabase>;
 let storage: ReturnType<typeof memoryBucket>;
 let env: App.Platform['env'];
@@ -135,6 +138,52 @@ it('returns raw-buffer memory while a verified chunk waits for R2 persistence', 
 	}
 });
 
+it('shrinks a deduplicated path reservation while its possession proof is streaming', async () => {
+	const { manifest, raws } = await seed();
+	expect((await handleCdcComplete(env, undefined, manifest)).status).toBe(200);
+	const reading = deferred<void>();
+	const resume = deferred<void>();
+	const request = new Request('https://cache.test/_api/v1/upload-path', {
+		method: 'PUT',
+		headers: {
+			'X-Attic-Nar-Info': JSON.stringify({
+				...manifest.nar_info,
+				store_path_hash: 'b'.repeat(32),
+				store_path: `/nix/store/${'b'.repeat(32)}-other`
+			})
+		},
+		body: new ReadableStream<Uint8Array>(
+			{
+				async pull(controller) {
+					reading.resolve();
+					await resume.promise;
+					controller.enqueue(raws[0]);
+					controller.enqueue(raws[1]);
+					controller.close();
+				}
+			},
+			{ highWaterMark: 0 }
+		),
+		duplex: 'half'
+	} as RequestInit);
+	const release = await admitUpload(request, 'path');
+	expect(uploadMemory.snapshot().usedBytes).toBe(UPLOAD_SLOT_BYTES);
+	const upload = handleUploadPath(request, env, undefined, () => true, null, release);
+	try {
+		await reading.promise;
+		expect(uploadMemory.snapshot()).toMatchObject({ usedBytes: 1024 * 1024, active: 1 });
+	} finally {
+		resume.resolve();
+		try {
+			const response = await upload;
+			expect(response.status).toBe(200);
+			expect(await response.json()).toMatchObject({ kind: 'deduplicated' });
+		} finally {
+			release();
+		}
+	}
+});
+
 it('prefetches the next R2 chunk without holding WASM or exceeding the shared byte budget', async () => {
 	const { manifest, raws } = await seed();
 	const reading = deferred<void>();
@@ -167,7 +216,7 @@ it('prefetches the next R2 chunk without holding WASM or exceeding the shared by
 		expect(await withWasmSlot(async () => 'available')).toBe('available');
 		acquired = uploadMemory.tryAcquire(UPLOAD_SLOT_BYTES);
 		expect(acquired).toBe(true);
-		expect(uploadMemory.tryAcquire(1)).toBe(false);
+		expect(uploadMemory.snapshot().usedBytes).toBeLessThan(2 * UPLOAD_SLOT_BYTES);
 	} finally {
 		if (acquired) uploadMemory.release(UPLOAD_SLOT_BYTES);
 		resume.resolve();
@@ -205,6 +254,89 @@ it('cancels unused read-ahead and releases memory and holds after corrupt stored
 	expect(acquired).toBe(true);
 });
 
+it('rejects a completion body that exceeds the R2 size used for admission', async () => {
+	const { manifest } = await seed();
+	const firstKey = [...storage.objects.keys()][0];
+	const get = storage.bucket.get.getMockImplementation()!;
+	vi.spyOn(storage.bucket, 'get').mockImplementation(async (key) => {
+		const object = await get(key);
+		return key === firstKey ? { ...object!, size: 2 } : object;
+	});
+	const response = await handleCdcComplete(env, undefined, manifest);
+	expect(response.status).toBe(409);
+	expect(await response.json()).toEqual({ missing_chunk_hashes: [manifest.chunks[0].hash] });
+	expect(uploadMemory.snapshot()).toMatchObject({ usedBytes: 0, active: 0 });
+});
+
+it.each(['recovers', 'fails again'] as const)(
+	'retries only the incomplete chunk when the second R2 read %s',
+	async (outcome) => {
+		const { manifest, raws } = await seed();
+		const [firstKey, secondKey] = [...storage.objects.keys()];
+		const get = storage.bucket.get.getMockImplementation()!;
+		let attempts = 0;
+		vi.spyOn(storage.bucket, 'get').mockImplementation(async (key) => {
+			const object = await get(key);
+			if (key === secondKey && (++attempts === 1 || outcome === 'fails again')) {
+				return { ...object!, body: new Response(raws[1].subarray(0, 1)).body };
+			}
+			return object;
+		});
+		const completion = handleCdcComplete(env, undefined, manifest);
+		if (outcome === 'recovers') {
+			expect((await completion).status).toBe(200);
+		} else {
+			await expect(completion).rejects.toMatchObject({
+				message: 'Chunk storage temporarily unavailable',
+				retryAfter: 5
+			});
+			expect(fixture.sqlite.prepare('SELECT COUNT(*) AS n FROM nar').get()!.n).toBe(0);
+		}
+		expect(attempts).toBe(2);
+		expect(storage.bucket.get.mock.calls.filter(([key]) => key === firstKey)).toHaveLength(1);
+		expect(
+			fixture.sqlite.prepare('SELECT COUNT(*) AS n FROM chunk WHERE file_hash IS NULL').get()!.n
+		).toBe(0);
+		expect(
+			fixture.sqlite.prepare('SELECT COUNT(*) AS n FROM chunk WHERE holders_count != 0').get()!.n
+		).toBe(0);
+		expect(uploadMemory.snapshot()).toMatchObject({ usedBytes: 0, active: 0 });
+	}
+);
+
+it('releases admission on cancellation while an R2 retry waits for headers', async () => {
+	const { manifest, raws } = await seed();
+	const firstKey = [...storage.objects.keys()][0];
+	const get = storage.bucket.get.getMockImplementation()!;
+	const retrying = deferred<void>();
+	const resume = deferred<void>();
+	const cancelled = deferred<void>();
+	const abort = new AbortController();
+	let attempts = 0;
+	vi.spyOn(storage.bucket, 'get').mockImplementation(async (key) => {
+		const object = await get(key);
+		if (key !== firstKey) return object;
+		if (++attempts === 1) {
+			return { ...object!, body: new Response(raws[0].subarray(0, 1)).body };
+		}
+		retrying.resolve();
+		await resume.promise;
+		const body = new ReadableStream<Uint8Array>({ cancel: () => cancelled.resolve() });
+		return { ...object!, body };
+	});
+	const completion = handleCdcComplete(env, undefined, manifest, abort.signal);
+	const failed = expect(completion).rejects.toThrow('Chunk storage temporarily unavailable');
+	try {
+		await retrying.promise;
+		abort.abort();
+		await failed;
+		expect(uploadMemory.snapshot()).toMatchObject({ usedBytes: 0, active: 0 });
+	} finally {
+		resume.resolve();
+	}
+	await cancelled.promise;
+});
+
 it('does not buffer completion bodies while admission is full, and releases holds on refusal', async () => {
 	const { manifest } = await seed();
 	const read = vi.fn();
@@ -229,7 +361,7 @@ it('does not buffer completion bodies while admission is full, and releases hold
 				event: 'nimbus.upload_admission',
 				kind: 'completion',
 				outcome: 'refused',
-				requestedBytes: UPLOAD_SLOT_BYTES,
+				requestedBytes: fixtureChunkWeight,
 				waitLimitMs: 5_000,
 				after: expect.objectContaining({
 					usedBytes: held,
@@ -254,7 +386,7 @@ it('does not buffer completion bodies while admission is full, and releases hold
 	expect(acquired).toBe(true);
 });
 
-it('buffers the next body while the current body is still reading, within two slots', async () => {
+it('admits a path upload while slow completion reads hold foreground and read-ahead buffers', async () => {
 	const { manifest, raws } = await seed();
 	const firstReading = deferred<void>();
 	const secondReading = deferred<void>();
@@ -282,30 +414,27 @@ it('buffers the next body while the current body is still reading, within two sl
 	const completion = handleCdcComplete(env, undefined, manifest);
 	try {
 		await secondReading.promise;
-		expect(uploadMemory.tryAcquire(1)).toBe(false);
+		expect(uploadMemory.snapshot()).toMatchObject({
+			usedBytes: 2 * fixtureChunkWeight,
+			active: 2
+		});
 		expect(await withWasmSlot(async () => 'available')).toBe('available');
-		const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-		vi.useFakeTimers();
+		const bytes = 3 * 1024 * 1024;
+		const release = await admitUpload(
+			new Request('https://cache.test/_api/v1/upload-path', {
+				method: 'PUT',
+				headers: { 'Content-Length': String(bytes) }
+			}),
+			'path'
+		);
 		try {
-			const admission = admitUpload(chunkRequest(new Uint8Array([1])), 'chunk');
-			const refused = expect(admission).rejects.toMatchObject({
-				message: 'Upload memory busy; retry shortly'
-			});
-			await vi.advanceTimersByTimeAsync(5_000);
-			await refused;
-			expect(JSON.parse(warning.mock.calls.at(-1)![0])).toMatchObject({
-				event: 'nimbus.upload_admission',
-				kind: 'chunk',
-				outcome: 'refused',
-				after: {
-					usedBytes: 2 * UPLOAD_SLOT_BYTES,
-					active: 2,
-					prefetchBytes: UPLOAD_SLOT_BYTES,
-					prefetchActive: 1
-				}
+			expect(uploadMemory.snapshot()).toMatchObject({
+				usedBytes: 2 * fixtureChunkWeight + uploadWeight(bytes),
+				active: 3,
+				queued: 0
 			});
 		} finally {
-			vi.useRealTimers();
+			release();
 		}
 	} finally {
 		resume.resolve();
@@ -359,7 +488,7 @@ it('cancels a buffered next body immediately when verification of the current ch
 	uploadMemory.release(2 * UPLOAD_SLOT_BYTES);
 });
 
-it('lets two completions progress when their leading chunks occupy both slots', async () => {
+it('lets two completions progress when their leading chunks fill the remaining budget', async () => {
 	const { manifest } = await seed();
 	const firstKey = [...storage.objects.keys()][0];
 	const bothReading = deferred<void>();
@@ -393,6 +522,8 @@ it('lets two completions progress when their leading chunks occupy both slots', 
 			store_path: `/nix/store/${'b'.repeat(32)}-test`
 		}
 	};
+	const blocker = 2 * UPLOAD_SLOT_BYTES - 2 * fixtureChunkWeight;
+	expect(uploadMemory.tryAcquire(blocker)).toBe(true);
 	const completions = [
 		handleCdcComplete(env, undefined, manifest),
 		handleCdcComplete(env, undefined, other)
@@ -402,8 +533,12 @@ it('lets two completions progress when their leading chunks occupy both slots', 
 		expect(uploadMemory.tryAcquire(1)).toBe(false);
 	} finally {
 		resume.resolve();
+		try {
+			expect((await Promise.all(completions)).map((r) => r.status)).toEqual([200, 200]);
+		} finally {
+			uploadMemory.release(blocker);
+		}
 	}
-	expect((await Promise.all(completions)).map((r) => r.status)).toEqual([200, 200]);
 	expect(uploadMemory.tryAcquire(2 * UPLOAD_SLOT_BYTES)).toBe(true);
 	uploadMemory.release(2 * UPLOAD_SLOT_BYTES);
 });

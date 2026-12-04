@@ -21,6 +21,12 @@ const MAX_CHUNK = 16 * 1024 * 1024;
 const MASK_S = (1 << (AVG_CHUNK_BITS + 1)) - 1;
 const MASK_L = (1 << (AVG_CHUNK_BITS - 1)) - 1;
 
+function isChunkBoundary(size: number, hash: number): boolean {
+	return (
+		size >= MIN_CHUNK && ((hash & (size < AVG_CHUNK ? MASK_S : MASK_L)) === 0 || size >= MAX_CHUNK)
+	);
+}
+
 // Deterministic 31-bit gear table (splitmix32). The values are arbitrary but
 // must never change: chunk boundaries — and therefore dedup — depend on them.
 const GEAR = (() => {
@@ -78,9 +84,7 @@ export class FastCdcChunker {
 		while (i < this.len) {
 			hash = ((hash << 1) + GEAR[this.buf[i]]) & 0x7fffffff;
 			i++;
-			if (i < MIN_CHUNK) continue;
-			const mask = i < AVG_CHUNK ? MASK_S : MASK_L;
-			if ((hash & mask) === 0 || i >= MAX_CHUNK) {
+			if (isChunkBoundary(i, hash)) {
 				out.push(this.buf.slice(0, i));
 				this.buf.copyWithin(0, i, this.len);
 				this.len -= i;
@@ -93,11 +97,20 @@ export class FastCdcChunker {
 	}
 }
 
-/** One-shot chunking for fully buffered NARs. */
+/** One-shot chunking for fully buffered NARs. The chunks share the input's
+ * backing buffer, which callers keep immutable while using them. */
 export function chunkBuffer(data: Uint8Array): Uint8Array[] {
-	const chunker = new FastCdcChunker();
-	const chunks = chunker.push(data);
-	const rest = chunker.finish();
-	if (rest) chunks.push(rest);
+	const chunks: Uint8Array[] = [];
+	let start = 0;
+	let hash = 0;
+	for (let end = 1; end <= data.length; end++) {
+		hash = ((hash << 1) + GEAR[data[end - 1]]) & 0x7fffffff;
+		if (isChunkBoundary(end - start, hash)) {
+			chunks.push(data.subarray(start, end));
+			start = end;
+			hash = 0;
+		}
+	}
+	if (start < data.length) chunks.push(data.subarray(start));
 	return chunks;
 }
