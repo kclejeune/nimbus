@@ -51,6 +51,7 @@ import { TtlMemo } from './ttl-memo';
 import {
 	withR2Retry,
 	newFixedLengthStream,
+	mapConcurrent,
 	CACHEABLE_NAR_BYTES,
 	type ExecutionContext
 } from './platform';
@@ -842,29 +843,27 @@ function prefetchReferences(
 	// sequential.
 	ctx.waitUntil(
 		(async () => {
-			const warms: Promise<void>[] = [];
+			const toWarm: string[] = [];
 			for (const hash of candidates) {
 				const key = `${cacheName}:${hash}`;
 				if (recentPrefetches.get(key)) continue;
 				if (!(await takePrefetchBudget(env))) break;
 				recentPrefetches.set(key, true);
+				toWarm.push(hash);
+			}
+			await mapConcurrent(toWarm, 4, async (hash) => {
 				const url = new URL(base);
 				url.pathname = `/${cacheName}/${hash}.narinfo`;
-				warms.push(
-					(async () => {
-						try {
-							const res = await store.fetch(
-								new Request(url, { headers: { [PREFETCH_MARKER_HEADER]: '1' } })
-							);
-							// narinfo bodies are tiny; consume so the cache write completes.
-							await res.arrayBuffer();
-						} catch {
-							// best-effort
-						}
-					})()
-				);
-			}
-			await Promise.all(warms);
+				try {
+					const res = await store.fetch(
+						new Request(url, { headers: { [PREFETCH_MARKER_HEADER]: '1' } })
+					);
+					// narinfo bodies are tiny; consume so the cache write completes.
+					await res.arrayBuffer();
+				} catch {
+					// best-effort
+				}
+			});
 		})()
 	);
 }

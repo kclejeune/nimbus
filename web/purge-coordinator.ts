@@ -31,7 +31,7 @@ export class PurgeCoordinator extends DurableObject<App.Platform['env']> {
 		return this.queue.scheduleRepair(key);
 	}
 	pathPurge(id: string, receipt: string, tags: string[]) {
-		return this.queue.repairPurge('path-purge:' + id, receipt, tags, !id.startsWith('gc:'));
+		return this.queue.repairPurge('path-purge:' + id, receipt, tags, !id.startsWith('gc:'), true);
 	}
 	alarm() {
 		return this.queue.alarm();

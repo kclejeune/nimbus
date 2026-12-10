@@ -11,6 +11,7 @@
 //   through hooks.server.ts. The adapter emits to .svelte-kit/cloudflare via
 //   wrangler.adapter.jsonc, so this file is never overwritten by builds.
 
+import { readSession } from './src/lib/server/cache/db';
 import { processChunkRepair, replayChunkRepairs } from './src/lib/server/cache/repair';
 import { replayPathPurges } from './src/lib/server/cache/closure-purge';
 import {
@@ -104,7 +105,6 @@ export class CachedStore extends WorkerEntrypoint {
 			await this.purgeUnjournaled(tags, true);
 			return true;
 		}
-		await coordinator.scheduleRepair('path-purge:' + id);
 		return coordinator.pathPurge(id, receipt, tags);
 	}
 
@@ -189,11 +189,17 @@ export class CachedStore extends WorkerEntrypoint {
 	}
 
 	/** Replay both durable journals: pending cache purges, then chunk repairs. */
-	async replayJournals() {
+	async replayJournals(opts: { purges?: boolean; repairs?: boolean } = {}) {
+		const runPurges = opts.purges ?? true;
+		const runRepairs = opts.repairs ?? true;
 		try {
-			await replayPurges(this.env as Env, (tags) => this.purgeUnjournaled(tags, false));
+			if (runPurges) {
+				await replayPurges(this.env as Env, (tags) => this.purgeUnjournaled(tags, false));
+			}
 		} finally {
-			await replayChunkRepairs(this.env as Env, (key) => this.processChunkRepair(key));
+			if (runRepairs) {
+				await replayChunkRepairs(this.env as Env, (key) => this.processChunkRepair(key));
+			}
 		}
 	}
 
@@ -247,25 +253,67 @@ export default {
 		return sveltekit.fetch(request, env, ctx);
 	},
 
-	async scheduled(controller: { cron: string }, env: Env, ctx: unknown) {
-		await replayPathPurges(env, ctx as App.Platform['ctx']).catch((e) =>
-			console.warn('path purge replay failed', e)
-		);
-		await env.ATTIC_DB.prepare(
-			"DELETE FROM path_purge WHERE state='done' AND julianday(created_at)<julianday('now','-1 day')"
-		)
-			.run()
-			.catch((e) => console.warn('path purge receipt cleanup failed', e));
+	async scheduled(controller: { cron: string; scheduledTime?: number }, env: Env, ctx: unknown) {
+		const isNightly = controller.cron !== '* * * * *';
+		// On the every-minute continuation tick, probe a replica once to skip
+		// primary queries, DO RPCs, and R2 listing when there is no pending work.
+		let hasPurge = true;
+		let hasRepair = true;
+		let hasDueGc = isNightly;
+		if (!isNightly) {
+			const status = await readSession(env.ATTIC_DB)
+				.prepare(
+					"SELECT EXISTS(SELECT 1 FROM path_purge WHERE state='deleted') AS has_purge, " +
+						'EXISTS(SELECT 1 FROM chunk_repair) AS has_repair, ' +
+						"(SELECT value FROM server_config WHERE key='gc_job') AS gc_job"
+				)
+				.first<{ has_purge: number; has_repair: number; gc_job: string | null }>()
+				.catch(() => null);
+			if (status) {
+				hasPurge = status.has_purge !== 0;
+				hasRepair = status.has_repair !== 0;
+				if (status.gc_job) {
+					try {
+						const parsed = JSON.parse(status.gc_job) as { nextAt?: number };
+						hasDueGc = !(typeof parsed.nextAt === 'number' && parsed.nextAt > Date.now());
+					} catch {
+						hasDueGc = true;
+					}
+				}
+			} else {
+				hasDueGc = true;
+			}
+		}
+		if (hasPurge) {
+			await replayPathPurges(env, ctx as App.Platform['ctx']).catch((e) =>
+				console.warn('path purge replay failed', e)
+			);
+		}
+		if (isNightly) {
+			await env.ATTIC_DB.prepare(
+				"DELETE FROM path_purge WHERE state='done' AND julianday(created_at)<julianday('now','-1 day')"
+			)
+				.run()
+				.catch((e) => console.warn('path purge receipt cleanup failed', e));
+		}
 		// Read-path revalidation stays TTL-based: passthrough narinfos carry
 		// edge max-age and D1 positive verdicts expire lazily. Opt-in broken
 		// closure cleanup below verifies only its bounded maintenance sample.
-		try {
-			await (
-				ctx as import('./src/lib/server/cache/platform').ExecutionContext
-			).exports?.CachedStore?.replayJournals();
-		} catch (e) {
-			console.warn('journal replay failed', e);
+		// Check the R2 fallback purge journal every 15 minutes + nightly (it is
+		// only written when the PurgeCoordinator DO RPC fails).
+		const checkR2Journal =
+			isNightly || Math.floor((controller.scheduledTime ?? Date.now()) / 60_000) % 15 === 0;
+		if (checkR2Journal || hasRepair) {
+			try {
+				await (
+					ctx as import('./src/lib/server/cache/platform').ExecutionContext
+				).exports?.CachedStore?.replayJournals({ purges: checkR2Journal, repairs: hasRepair });
+			} catch (e) {
+				console.warn('journal replay failed', e);
+			}
 		}
-		await continueScheduledGc(env, ctx as App.Platform['ctx'], controller.cron !== '* * * * *');
+		if (hasDueGc) {
+			await continueScheduledGc(env, ctx as App.Platform['ctx'], isNightly);
+		}
 	}
 };

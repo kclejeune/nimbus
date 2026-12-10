@@ -405,9 +405,13 @@ export async function continueScheduledGc(
 		const started = Date.now();
 		const paced = { ...env, ATTIC_DB: pacedGcDatabase(db, pacer) };
 		const yieldRefs = () => pacer.resumeAt > Date.now() || Date.now() - started >= GC_SLICE_MS;
-		const checkpoint = async () => {
+		let lastSavedAt = started;
+		const checkpoint = async (force = false) => {
 			pacer.check();
-			await save();
+			if (force || Date.now() - lastSavedAt >= 5_000) {
+				await save();
+				lastSavedAt = Date.now();
+			}
 			gcCheckpoint(paced.ATTIC_DB);
 		};
 		const cacheDone = async (id: number) => {
@@ -565,7 +569,7 @@ function gcPhases(
 	yieldRefs = () => false,
 	cacheDone: (id: number) => Promise<void> = async () => {},
 	rootDone: (id: number) => Promise<void> = async () => {},
-	checkpoint: () => Promise<void> = async () => {}
+	checkpoint: (force?: boolean) => Promise<void> = async () => {}
 ): GcPhase[] {
 	const db = env.ATTIC_DB,
 		stats = progress.stats,
@@ -592,9 +596,9 @@ function gcPhases(
 						await runBrokenClosureGc(env, opts.ctx, {
 							cacheId: progress.brokenCacheId,
 							progress: (progress.brokenWork ??= {}),
-							checkpoint: async (id) => {
+							checkpoint: async (id, force) => {
 								progress.brokenCacheId = id;
-								await checkpoint();
+								await checkpoint(force);
 							}
 						})
 					);
@@ -815,24 +819,38 @@ export async function syncObjectRefs(
 
 	let batchSize = REF_SYNC_BATCH;
 	for (let start = bounds.watermark; start < bounds.max_id;) {
-		let end = Math.min(start + batchSize, bounds.max_id);
+		// Keyset LIMIT skips arbitrarily wide deleted-ID gaps in one query
+		// instead of iterating empty id ranges.
 		const { results: window } = await db
 			.prepare(
 				'SELECT id, json_array_length(refs) AS refs FROM object ' +
-					'WHERE id > ?1 AND id <= ?2 ORDER BY id'
+					'WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT ?3'
 			)
-			.bind(start, end)
+			.bind(start, bounds.max_id, batchSize)
 			.all<{ id: number; refs: number }>();
+		if (window.length === 0) {
+			await db
+				.prepare(
+					`INSERT INTO server_config (key, value) VALUES ('${REF_SYNC_WATERMARK_KEY}', ?1) ` +
+						'ON CONFLICT (key) DO UPDATE SET value = excluded.value ' +
+						'WHERE CAST(excluded.value AS INTEGER) > CAST(server_config.value AS INTEGER)'
+				)
+				.bind(String(bounds.max_id))
+				.run();
+			break;
+		}
 		let refs = 0;
 		let last = start;
+		let capped = false;
 		for (const object of window) {
 			if (last > start && refs + object.refs > REF_SYNC_MAX_REFS) {
-				end = last;
+				capped = true;
 				break;
 			}
 			refs += object.refs;
 			last = object.id;
 		}
+		const end = !capped && window.length < batchSize ? bounds.max_id : last;
 		const results = await db.batch([
 			db
 				.prepare(
@@ -932,15 +950,27 @@ const UNREACHABLE_SQL =
  * non-detached object nor from a gc_root closure. These are the rows the
  * removal actually deletes — everything else detached is still someone's
  * dependency and keeps serving until its last referrer goes.
+ *
+ * Seeded from idx_object_detached_cache rather than walking the entire live
+ * graph: a detached object is kept iff it is a gc_root, has any direct
+ * non-detached parent (O(1) EXISTS via idx_object_ref_child), or is reachable
+ * through detached edges from one.
  */
 const REAP_DETACHED_SQL =
 	'WITH RECURSIVE keep(id) AS (' +
-	'  SELECT id FROM object' +
-	'   WHERE cache_id = ?1 AND (' +
-	'     detached_at IS NULL' +
-	'     OR store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'  SELECT o.id FROM object o' +
+	'   WHERE o.cache_id = ?1 AND o.detached_at IS NOT NULL AND (' +
+	'     o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'     OR EXISTS (' +
+	'       SELECT 1 FROM object_ref r JOIN object p ON p.id = r.object_id' +
+	'        WHERE r.child_id = o.id AND p.detached_at IS NULL' +
+	'     )' +
 	'   )' +
-	closureStep('keep') +
+	'  UNION' +
+	'  SELECT r.child_id FROM keep k' +
+	'    JOIN object_ref r ON r.object_id = k.id' +
+	'    JOIN object c ON c.id = r.child_id' +
+	'   WHERE r.child_id IS NOT NULL AND c.detached_at IS NOT NULL' +
 	') ' +
 	DOOMED_COLUMNS +
 	' WHERE o.cache_id = ?1 AND o.detached_at IS NOT NULL' +
@@ -953,17 +983,43 @@ const REAP_DETACHED_SQL =
  * objects don't anchor here either (same rule as UNREACHABLE_SQL): a
  * removed-but-not-yet-reaped straggler must not protect closure members
  * from size eviction.
+ *
+ * Scoped to `target` instead of walking every live object in the cache:
+ * `target` is closed under outgoing edges, so an external referrer keeps a
+ * target member iff it is live (`detached_at IS NULL`) or in `live_detached`
+ * (a detached external object itself kept by a live object or gc_root, read
+ * from idx_object_detached_cache).
  */
 const EXCLUSIVE_CLOSURE_SQL =
 	'WITH RECURSIVE target(id) AS (' +
 	'  SELECT id FROM object WHERE cache_id = ?1 AND store_path_hash = ?2' +
 	closureStep('target') +
-	'), keep(id) AS (' +
+	'), live_detached(id) AS (' +
 	'  SELECT o.id FROM object o' +
-	'   WHERE o.cache_id = ?1 AND (' +
-	'     (o.id NOT IN (SELECT id FROM target) AND o.detached_at IS NULL)' +
-	'     OR o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
-	'   )' +
+	'   WHERE o.cache_id = ?1 AND o.detached_at IS NOT NULL' +
+	'     AND o.id NOT IN (SELECT id FROM target)' +
+	'     AND (' +
+	'       o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'       OR EXISTS (' +
+	'         SELECT 1 FROM object_ref r JOIN object p ON p.id = r.object_id' +
+	'          WHERE r.child_id = o.id AND p.detached_at IS NULL' +
+	'       )' +
+	'     )' +
+	'  UNION' +
+	'  SELECT r.child_id FROM live_detached k' +
+	'    JOIN object_ref r ON r.object_id = k.id' +
+	'    JOIN object c ON c.id = r.child_id' +
+	'   WHERE r.child_id IS NOT NULL AND c.detached_at IS NOT NULL' +
+	'     AND c.id NOT IN (SELECT id FROM target)' +
+	'), keep(id) AS (' +
+	'  SELECT o.id FROM target t CROSS JOIN object o ON o.id = t.id' +
+	'   WHERE o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'      OR EXISTS (' +
+	'        SELECT 1 FROM object_ref r JOIN object p ON p.id = r.object_id' +
+	'         WHERE r.child_id = o.id' +
+	'           AND r.object_id NOT IN (SELECT id FROM target)' +
+	'           AND (p.detached_at IS NULL OR p.id IN (SELECT id FROM live_detached))' +
+	'      )' +
 	closureStep('keep') +
 	') ' +
 	DOOMED_COLUMNS +
@@ -993,10 +1049,10 @@ const OLDEST_TOP_LEVEL_SQL =
 
 /** Deduplicated NAR bytes attributed to a cache (distinct nars, summed). */
 const CACHE_SIZE_SQL =
-	'SELECT COALESCE(SUM(sz.bytes), 0) AS n ' +
+	'SELECT COALESCE(SUM(ch.file_size), 0) AS n ' +
 	'FROM (SELECT DISTINCT nar_id FROM object WHERE cache_id = ?1) o ' +
-	'JOIN (SELECT cr.nar_id, SUM(ch.file_size) AS bytes FROM chunkref cr ' +
-	'JOIN chunk ch ON ch.id = cr.chunk_id GROUP BY cr.nar_id) sz ON sz.nar_id = o.nar_id';
+	'JOIN chunkref cr ON cr.nar_id = o.nar_id ' +
+	'JOIN chunk ch ON ch.id = cr.chunk_id';
 
 const cacheSizesMemo = new AsyncMemo<Map<number, number>>(5 * 60_000, 1, 10_000);
 
@@ -1232,6 +1288,17 @@ async function reapUnreachable(
 	dryRun: boolean,
 	purgeTags: string[] | undefined
 ): Promise<number> {
+	// Skip the full-cache recursive closure CTE when no object in the cache
+	// is expired or detached.
+	const hasCandidate = await db
+		.prepare(
+			'SELECT 1 FROM object WHERE cache_id = ?1 ' +
+				'AND (detached_at IS NOT NULL OR COALESCE(last_accessed_at, created_at) < ?2) LIMIT 1'
+		)
+		.bind(cacheId, cutoff)
+		.first();
+	if (!hasCandidate) return 0;
+
 	let reaped = 0;
 	let afterId = 0;
 	for (;;) {
@@ -1856,15 +1923,21 @@ async function probeUncoveredRefs(
 				? await db
 						.prepare(
 							`
-    SELECT r.ref_hash AS h FROM object_ref r INDEXED BY idx_object_ref_ref_hash
-    CROSS JOIN object o ON o.id=r.object_id
-    WHERE r.ref_hash > ?1 AND r.ref_hash <= ?2 AND r.child_id IS NULL
-    AND o.detached_at IS NULL AND o.created_at < ?3
-    AND NOT EXISTS (SELECT 1 FROM upstream_check uc WHERE uc.store_path_hash=r.ref_hash AND uc.present <> ${VERDICT_ABSENT})
-    GROUP BY r.ref_hash ORDER BY r.ref_hash LIMIT ?4
+    WITH candidates(ref_hash) AS (
+      SELECT CAST(value AS TEXT) FROM json_each(?1) j
+      WHERE NOT EXISTS (SELECT 1 FROM upstream_check uc WHERE uc.store_path_hash=j.value AND uc.present <> ${VERDICT_ABSENT})
+    )
+    SELECT r.ref_hash AS h FROM candidates r
+    WHERE EXISTS (
+      SELECT 1 FROM object_ref e INDEXED BY idx_object_ref_ref_hash
+      CROSS JOIN object o ON o.id=e.object_id
+      WHERE e.ref_hash=r.ref_hash AND e.child_id IS NULL
+        AND o.detached_at IS NULL AND o.created_at < ?2
+    )
+    LIMIT ?3
    `
 						)
-						.bind(work.probeAfter, window.end, work.cutoff, remaining + 1)
+						.bind(JSON.stringify(window.hashes), work.cutoff, remaining + 1)
 						.all<{ h: string }>()
 				: { results: [] };
 			const hashes = results.slice(0, remaining).map((r) => r.h);
@@ -2040,13 +2113,10 @@ async function reapOrphans(
 				console.warn(`gc: failed to delete ${keys.length} R2 chunk objects: ${error}`);
 				return claimed;
 			}
-			for (let i = 0; i < claimed.length; i += PARAM_BATCH) {
-				if (i > 0) gcCheckDeadline(db);
-				const ids = claimed.slice(i, i + PARAM_BATCH).map((c) => c.id);
-				const placeholders = ids.map((_, j) => `?${j + 1}`).join(', ');
+			if (claimed.length) {
 				const result = await db
-					.prepare(`DELETE FROM chunk WHERE state='D' AND id IN (${placeholders})`)
-					.bind(...ids)
+					.prepare("DELETE FROM chunk WHERE state='D' AND id IN (SELECT value FROM json_each(?1))")
+					.bind(JSON.stringify(claimed.map((c) => c.id)))
 					.run();
 				stats.orphan_chunks_reaped += result.meta.changes ?? 0;
 			}
@@ -2069,14 +2139,17 @@ interface UpstreamPruneProgress {
 	after?: UpstreamCheckKey;
 }
 const UPSTREAM_PRUNE_SCAN_ROWS = 256;
-// Two key bindings per row, plus the three cutoff bindings, below D1's limit.
+// Bounded so each DELETE stays tiny under D1's write-amplification pacing
+// (~48 rows × 3 indexed writes = 144 rows written per batch).
 const UPSTREAM_PRUNE_DELETE_ROWS = Math.floor((PARAM_BATCH - 3) / 2);
+// Live expiry recheck evaluated atomically during DELETE so concurrent
+// refreshes or upstream TTL edits never lose a live verdict.
 const upstreamCheckExpired =
-	`(present = ${VERDICT_ABSENT} AND checked_at < ?1) ` +
-	`OR (present <> ${VERDICT_ABSENT} AND checked_at < ?2 ` +
-	'AND julianday(checked_at) < julianday(?3) - ' +
-	'(SELECT ttl FROM upstream WHERE id = upstream_id) / 86400.0) ' +
-	'OR NOT EXISTS (SELECT 1 FROM upstream WHERE id = upstream_id)';
+	`(upstream_check.present = ${VERDICT_ABSENT} AND upstream_check.checked_at < ?1) ` +
+	`OR (upstream_check.present <> ${VERDICT_ABSENT} AND upstream_check.checked_at < ?2 ` +
+	'AND julianday(upstream_check.checked_at) < julianday(?3) - ' +
+	'(SELECT ttl FROM upstream WHERE id = upstream_check.upstream_id) / 86400.0) ' +
+	'OR NOT EXISTS (SELECT 1 FROM upstream WHERE id = upstream_check.upstream_id)';
 
 /** Scan the verdict table once in bounded primary-key windows. No expiry
  * index: its hot-write cost exceeds the nightly scan saving. Fixed cutoffs
@@ -2088,7 +2161,7 @@ const upstreamCheckExpired =
 export async function pruneUpstreamChecks(
 	db: D1,
 	progress: { upstreamPrune?: UpstreamPruneProgress } = {},
-	checkpoint: () => Promise<void> = async () => {}
+	checkpoint: (force?: boolean) => Promise<void> = async () => {}
 ): Promise<void> {
 	const work = (progress.upstreamPrune ??= { at: new Date().toISOString() });
 	if (!work.through) {
@@ -2106,33 +2179,45 @@ export async function pruneUpstreamChecks(
 		await checkpoint();
 	}
 	const at = new Date(work.at).getTime();
-	const cutoffs = [
-		new Date(at - UPSTREAM_ABSENT_TTL_SECS * 1000).toISOString(),
-		new Date(at - UPSTREAM_PRESENT_TTL_SECS * 1000).toISOString(),
-		work.at
-	];
+	const absentCutoff = new Date(at - UPSTREAM_ABSENT_TTL_SECS * 1000).toISOString();
+	const presentFloor = new Date(at - UPSTREAM_PRESENT_TTL_SECS * 1000).toISOString();
+	const cutoffs = [absentCutoff, presentFloor, work.at];
 	while (true) {
 		const complete = await gcWorkUnit(db, async () => {
+			// Evaluate scan-side expiry in JS with precomputed ISO cutoffs to avoid
+			// per-row julianday() and correlated TTL subqueries across the whole table.
+			const upstreams = (
+				await db.prepare('SELECT id, ttl FROM upstream').all<{ id: number; ttl: number }>()
+			).results;
+			const cutoffByUpstream = new Map<number, string>();
+			for (const u of upstreams) {
+				cutoffByUpstream.set(u.id, new Date(at - u.ttl * 1000).toISOString());
+			}
 			const after = work.after;
 			const { results: rows } = await db
 				.prepare(
-					`SELECT upstream_id, store_path_hash, (${upstreamCheckExpired}) AS expired ` +
-						'FROM upstream_check WHERE (upstream_id, store_path_hash) <= (?4, ?5) ' +
-						(after ? 'AND (upstream_id, store_path_hash) > (?6, ?7) ' : '') +
+					'SELECT upstream_id, store_path_hash, present, checked_at ' +
+						'FROM upstream_check WHERE (upstream_id, store_path_hash) <= (?1, ?2) ' +
+						(after ? 'AND (upstream_id, store_path_hash) > (?3, ?4) ' : '') +
 						`ORDER BY upstream_id, store_path_hash LIMIT ${UPSTREAM_PRUNE_SCAN_ROWS}`
 				)
 				.bind(
-					...cutoffs,
 					work.through!.upstream_id,
 					work.through!.store_path_hash,
 					...(after ? [after.upstream_id, after.store_path_hash] : [])
 				)
-				.all<UpstreamCheckKey & { expired: number }>();
+				.all<UpstreamCheckKey & { present: number; checked_at: string }>();
 			if (!rows.length) return true;
-			let pending: UpstreamCheckKey[] = [];
+			let pending: [number, string][] = [];
 			for (let i = 0; i < rows.length; i++) {
 				const row = rows[i];
-				if (row.expired) pending.push(row);
+				const upstreamCutoff = cutoffByUpstream.get(row.upstream_id);
+				const expired =
+					upstreamCutoff === undefined ||
+					(row.present === VERDICT_ABSENT
+						? row.checked_at < absentCutoff
+						: row.checked_at < presentFloor && row.checked_at < upstreamCutoff);
+				if (expired) pending.push([row.upstream_id, row.store_path_hash]);
 				if (pending.length < UPSTREAM_PRUNE_DELETE_ROWS && i < rows.length - 1) continue;
 				if (pending.length) {
 					const keys = pending.map((_, j) => `(?${4 + j * 2}, ?${5 + j * 2})`).join(',');
@@ -2141,7 +2226,7 @@ export async function pruneUpstreamChecks(
 							`DELETE FROM upstream_check WHERE (${upstreamCheckExpired}) ` +
 								`AND (upstream_id, store_path_hash) IN (${keys})`
 						)
-						.bind(...cutoffs, ...pending.flatMap((r) => [r.upstream_id, r.store_path_hash]))
+						.bind(...cutoffs, ...pending.flatMap((r) => r))
 						.run();
 					pending = [];
 				}

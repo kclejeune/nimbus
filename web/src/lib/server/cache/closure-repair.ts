@@ -14,18 +14,30 @@ const PAGE_SIZE = 100;
 const REFERENCE_SCAN_HASHES = 512;
 
 export async function referenceWindow(db: D1, after = '') {
+	// Skip-scan distinct ref_hash values via idx_object_ref_ref_hash: jumping
+	// directly to the next hash avoids scanning thousands of duplicate edges
+	// per popular reference (e.g. glibc).
 	const { results } = await dbAll<{ ref_hash: string }>(
 		db
 			.prepare(
-				`SELECT ref_hash FROM object_ref WHERE ref_hash > ?1 GROUP BY ref_hash ORDER BY ref_hash LIMIT ${REFERENCE_SCAN_HASHES + 1}`
+				`WITH RECURSIVE distinct_refs(ref_hash, n) AS (
+				   SELECT (SELECT ref_hash FROM object_ref WHERE ref_hash > ?1 ORDER BY ref_hash LIMIT 1), 1
+				   UNION ALL
+				   SELECT (SELECT ref_hash FROM object_ref WHERE ref_hash > d.ref_hash ORDER BY ref_hash LIMIT 1), d.n + 1
+				   FROM distinct_refs d
+				   WHERE d.ref_hash IS NOT NULL AND d.n < ${REFERENCE_SCAN_HASHES + 1}
+				 )
+				 SELECT ref_hash FROM distinct_refs WHERE ref_hash IS NOT NULL`
 			)
 			.bind(after)
 	);
-	const end = results[Math.min(results.length, REFERENCE_SCAN_HASHES) - 1]?.ref_hash;
+	const hashes = results.slice(0, REFERENCE_SCAN_HASHES).map((r) => r.ref_hash);
+	const end = hashes.at(-1);
 	return {
+		hashes,
 		end,
 		more: results.length > REFERENCE_SCAN_HASHES,
-		scanned: Math.min(results.length, REFERENCE_SCAN_HASHES)
+		scanned: hashes.length
 	};
 }
 
@@ -86,34 +98,64 @@ export async function uncoveredReferences(
 	const window = boundedScan ? await referenceWindow(db, after) : undefined;
 	const end = window?.end;
 	if (window && !end) return { references: [], next_cursor: null, scanned_hashes: 0 };
-	const { results } = await dbAll<{ hash: string; name: string; referrers: number }>(
-		db
-			.prepare(
-				// Preserve the bounded ref_hash range scan and grouping order.
-				`WITH uncovered AS (
-			 SELECT r.ref_hash, MIN(r.object_id) AS parent_id, COUNT(*) AS referrers
-			 FROM object_ref r INDEXED BY idx_object_ref_ref_hash CROSS JOIN object o ON o.id = r.object_id
+	const graceCutoff = new Date(Date.now() - INTEGRITY_PUSH_GRACE_MS).toISOString();
+	const coverageJson = JSON.stringify(coverage);
+	// When bounded, filter the <=512 distinct window hashes against local
+	// objects and upstream verdicts BEFORE touching object_ref, skipping all
+	// edges of covered references (the 99% case).
+	const sql = window
+		? `WITH coverage AS MATERIALIZED (
+			 SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.cutoff') AS cutoff
+			 FROM json_each(?3)
+			), uncovered_hashes(ref_hash) AS MATERIALIZED (
+			 SELECT CAST(j.value AS TEXT) FROM json_each(?4) j
+			 WHERE NOT EXISTS (SELECT 1 FROM object child JOIN nar n ON n.id = child.nar_id
+			   WHERE child.cache_id = ?1 AND child.store_path_hash = j.value AND n.state = 'V')
+			 AND NOT EXISTS (SELECT 1 FROM upstream_check uc JOIN coverage u ON uc.upstream_id = u.id
+			   WHERE uc.store_path_hash = j.value AND uc.present <> 0 AND uc.checked_at >= u.cutoff)
+			 AND EXISTS (SELECT 1 FROM object_ref r INDEXED BY idx_object_ref_ref_hash
+			   CROSS JOIN object o ON o.id = r.object_id
+			   WHERE r.ref_hash = j.value AND r.child_id IS NULL
+			     AND o.cache_id = ?1 AND o.detached_at IS NULL AND o.created_at < ?2)
+			 LIMIT ${pageSize + 1}
+			), uncovered AS (
+			 SELECT c.ref_hash, MIN(r.object_id) AS parent_id, COUNT(*) AS referrers
+			 FROM uncovered_hashes c
+			 CROSS JOIN object_ref r INDEXED BY idx_object_ref_ref_hash ON r.ref_hash = c.ref_hash
+			 CROSS JOIN object o ON o.id = r.object_id
 			 WHERE r.child_id IS NULL AND o.cache_id = ?1 AND o.detached_at IS NULL
-			 AND r.ref_hash > ?2 ${window ? 'AND r.ref_hash <= ?5' : ''} AND o.created_at < ?3
-			 AND NOT EXISTS (SELECT 1 FROM object child JOIN nar n ON n.id = child.nar_id
-			   WHERE child.cache_id = ?1 AND child.store_path_hash = r.ref_hash AND n.state = 'V')
-			 AND NOT EXISTS (SELECT 1 FROM upstream_check uc JOIN json_each(?4) u
-			   ON uc.upstream_id = json_extract(u.value, '$.id')
-			   WHERE uc.store_path_hash = r.ref_hash AND uc.present <> 0
-			   AND uc.checked_at >= json_extract(u.value, '$.cutoff'))
-			 GROUP BY r.ref_hash ORDER BY r.ref_hash LIMIT ${pageSize + 1}
+			 AND o.created_at < ?2
+			 GROUP BY c.ref_hash
 			)
 			SELECT u.ref_hash AS hash, MIN(j.value) AS name, u.referrers
 			FROM uncovered u JOIN object o ON o.id = u.parent_id JOIN json_each(o.refs) j
 			ON substr(j.value, 1, 32) = u.ref_hash
 			GROUP BY u.ref_hash ORDER BY u.ref_hash`
+		: `WITH coverage AS MATERIALIZED (
+			 SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.cutoff') AS cutoff
+			 FROM json_each(?4)
+			), uncovered AS (
+			 SELECT r.ref_hash, MIN(r.object_id) AS parent_id, COUNT(*) AS referrers
+			 FROM object_ref r INDEXED BY idx_object_ref_ref_hash CROSS JOIN object o ON o.id = r.object_id
+			 WHERE r.child_id IS NULL AND o.cache_id = ?1 AND o.detached_at IS NULL
+			 AND r.ref_hash > ?2 AND o.created_at < ?3
+			 AND NOT EXISTS (SELECT 1 FROM object child JOIN nar n ON n.id = child.nar_id
+			   WHERE child.cache_id = ?1 AND child.store_path_hash = r.ref_hash AND n.state = 'V')
+			 AND NOT EXISTS (SELECT 1 FROM upstream_check uc JOIN coverage u ON uc.upstream_id = u.id
+			   WHERE uc.store_path_hash = r.ref_hash AND uc.present <> 0 AND uc.checked_at >= u.cutoff)
+			 GROUP BY r.ref_hash ORDER BY r.ref_hash LIMIT ${pageSize + 1}
 			)
+			SELECT u.ref_hash AS hash, MIN(j.value) AS name, u.referrers
+			FROM uncovered u JOIN object o ON o.id = u.parent_id JOIN json_each(o.refs) j
+			ON substr(j.value, 1, 32) = u.ref_hash
+			GROUP BY u.ref_hash ORDER BY u.ref_hash`;
+	const { results } = await dbAll<{ hash: string; name: string; referrers: number }>(
+		db
+			.prepare(sql)
 			.bind(
-				cacheId,
-				after,
-				new Date(Date.now() - INTEGRITY_PUSH_GRACE_MS).toISOString(),
-				JSON.stringify(coverage),
-				...(window ? [end!] : [])
+				...(window
+					? [cacheId, graceCutoff, coverageJson, JSON.stringify(window.hashes)]
+					: [cacheId, after, graceCutoff, coverageJson])
 			)
 	);
 	const references = results.slice(0, pageSize).map(({ hash, name, referrers }) => ({

@@ -49,7 +49,7 @@ export async function runBrokenClosureGc(
 	scan?: {
 		cacheId?: number;
 		progress?: BrokenGcProgress;
-		checkpoint: (cacheId: number) => Promise<void>;
+		checkpoint: (cacheId: number, force?: boolean) => Promise<void>;
 	}
 ) {
 	let stats = emptyStats();
@@ -259,7 +259,7 @@ export async function runBrokenClosureGc(
 			});
 			queue.shift();
 			pending.plans++;
-			await scan?.checkpoint(cache.id);
+			await scan?.checkpoint(cache.id, true);
 		}
 		stats.automatic_purge_deferred += queue.length;
 	} catch (error) {

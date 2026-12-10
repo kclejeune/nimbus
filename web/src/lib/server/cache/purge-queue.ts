@@ -21,6 +21,9 @@ type Pending = { tag: string; generation: number };
  * flight; an ambiguous outcome is retried, never assumed successful. */
 export class PurgeQueue {
 	private flight: { until: number } | undefined;
+	/** In-memory memo of the armed DO alarm timestamp (undefined = unknown after
+	 *  cold start, null = explicitly deleted). Avoids redundant setAlarm RPCs. */
+	private armedAt: number | null | undefined = undefined;
 	constructor(
 		private storage: Storage,
 		private purge: (tags: string[]) => Promise<PurgeResult>,
@@ -29,6 +32,10 @@ export class PurgeQueue {
 		storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_purge (
 			tag TEXT PRIMARY KEY, generation INTEGER NOT NULL, queued_at INTEGER NOT NULL,
 			urgent INTEGER NOT NULL)`);
+		storage.sql.exec(
+			'CREATE INDEX IF NOT EXISTS pending_purge_order ON pending_purge(urgent DESC, queued_at, tag)'
+		);
+		storage.sql.exec('CREATE INDEX IF NOT EXISTS pending_purge_queued ON pending_purge(queued_at)');
 		storage.sql.exec(`CREATE TABLE IF NOT EXISTS purge_clock (
 			id INTEGER PRIMARY KEY CHECK(id = 1), generation INTEGER NOT NULL, next_at INTEGER NOT NULL)`);
 		storage.sql.exec('INSERT OR IGNORE INTO purge_clock VALUES (1, 0, 0)');
@@ -70,9 +77,17 @@ export class PurgeQueue {
 		key: string,
 		receipt: string,
 		tags: string[],
-		urgent = false
+		urgent = false,
+		schedule = false
 	): Promise<boolean> {
 		this.storage.transactionSync(() => {
+			if (schedule) {
+				this.storage.sql.exec(
+					'INSERT OR IGNORE INTO repair_schedule VALUES (?, ?)',
+					key,
+					Date.now()
+				);
+			}
 			if (
 				this.storage.sql
 					.exec('SELECT 1 FROM repair_receipt WHERE key = ? AND receipt = ?', key, receipt)
@@ -81,16 +96,16 @@ export class PurgeQueue {
 				return;
 			this.storage.sql.exec('INSERT INTO repair_receipt VALUES (?, ?)', key, receipt);
 			const unique = [...new Set(tags)];
+			if (!unique.length) return;
 			const generation = this.stage(unique, urgent);
-			for (const tag of unique) {
-				this.storage.sql.exec(
-					'INSERT INTO repair_tag VALUES (?, ?, ?, ?)',
-					key,
-					receipt,
-					tag,
-					generation
-				);
-			}
+			this.storage.sql.exec(
+				'INSERT INTO repair_tag (key, receipt, tag, generation) ' +
+					'SELECT ?, ?, value, ? FROM json_each(?)',
+				key,
+				receipt,
+				generation,
+				JSON.stringify(unique)
+			);
 		});
 		await this.arm();
 		if (urgent) await this.flush();
@@ -109,16 +124,18 @@ export class PurgeQueue {
 				'UPDATE purge_clock SET generation = generation + 1 WHERE id = 1 RETURNING generation'
 			)
 			.one();
-		for (const tag of tags)
+		if (tags.length) {
 			this.storage.sql.exec(
-				`INSERT INTO pending_purge VALUES (?, ?, ?, ?)
+				`INSERT INTO pending_purge (tag, generation, queued_at, urgent)
+				 SELECT value, ?, ?, ? FROM json_each(?) WHERE true
 				 ON CONFLICT(tag) DO UPDATE SET generation = excluded.generation,
 				 urgent = MAX(pending_purge.urgent, excluded.urgent)`,
-				tag,
 				generation,
 				Date.now(),
-				urgent ? 1 : 0
+				urgent ? 1 : 0,
+				JSON.stringify(tags)
 			);
+		}
 		return generation;
 	}
 
@@ -167,6 +184,8 @@ export class PurgeQueue {
 	}
 
 	async alarm(): Promise<void> {
+		// The fired alarm has been consumed by the runtime.
+		this.armedAt = undefined;
 		try {
 			await this.flush();
 			await this.runRepairs();
@@ -198,32 +217,46 @@ export class PurgeQueue {
 			)
 			.one().next;
 		if (!depth && repairAt === null) {
-			await this.storage.deleteAlarm();
+			if (this.armedAt !== null) {
+				try {
+					await this.storage.deleteAlarm();
+					this.armedAt = null;
+				} catch (error) {
+					this.armedAt = undefined;
+					throw error;
+				}
+			}
 			return stats;
 		}
 		// Do not reset the batching window on every enqueue (a busy producer must
 		// not postpone draining indefinitely).
-		await this.storage.setAlarm(
-			Math.max(
-				Date.now() + 1,
-				Math.min(
-					depth
-						? Math.max(
-								(oldest ?? Date.now()) + BATCH_WINDOW_MS,
-								this.next(),
-								this.flight?.until ?? 0
-							)
-						: Infinity,
-					repairAt ?? Infinity
-				)
+		const target = Math.max(
+			Date.now() + 1,
+			Math.min(
+				depth
+					? Math.max((oldest ?? Date.now()) + BATCH_WINDOW_MS, this.next(), this.flight?.until ?? 0)
+					: Infinity,
+				repairAt ?? Infinity
 			)
 		);
+		if (this.armedAt !== target) {
+			try {
+				await this.storage.setAlarm(target);
+				this.armedAt = target;
+			} catch (error) {
+				this.armedAt = undefined;
+				throw error;
+			}
+		}
 		return stats;
 	}
 
 	private async flush(): Promise<void> {
 		if (this.flight && this.flight.until > Date.now()) {
-			await this.storage.setAlarm(this.flight.until);
+			if (this.armedAt !== this.flight.until) {
+				await this.storage.setAlarm(this.flight.until);
+				this.armedAt = this.flight.until;
+			}
 			return;
 		}
 		if (this.next() > Date.now()) {
@@ -257,18 +290,15 @@ export class PurgeQueue {
 			this.storage.transactionSync(() => {
 				if (this.flight !== flight) return;
 				if (result.success) {
-					for (const row of batch) {
-						this.storage.sql.exec(
-							'DELETE FROM repair_tag WHERE tag = ? AND generation <= ?',
-							row.tag,
-							row.generation
-						);
-						this.storage.sql.exec(
-							'DELETE FROM pending_purge WHERE tag = ? AND generation = ?',
-							row.tag,
-							row.generation
-						);
-					}
+					const retired = JSON.stringify(batch.map((row) => [row.tag, row.generation]));
+					this.storage.sql.exec(
+						"DELETE FROM repair_tag WHERE rowid IN (SELECT r.rowid FROM json_each(?) j JOIN repair_tag r ON r.tag = json_extract(j.value, '$[0]') AND r.generation <= json_extract(j.value, '$[1]'))",
+						retired
+					);
+					this.storage.sql.exec(
+						"DELETE FROM pending_purge WHERE rowid IN (SELECT p.rowid FROM json_each(?) j JOIN pending_purge p ON p.tag = json_extract(j.value, '$[0]') AND p.generation = json_extract(j.value, '$[1]'))",
+						retired
+					);
 				} else if (result.rateLimited) {
 					this.storage.sql.exec(
 						'UPDATE purge_clock SET next_at = ? WHERE id = 1',

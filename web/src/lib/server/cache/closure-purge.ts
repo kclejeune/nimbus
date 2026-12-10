@@ -196,8 +196,8 @@ export async function applyPurge(
 	autoDays: number | null = null
 ) {
 	const db = env.ATTIC_DB;
-	const prior = await dbFirst<Operation>(
-		db.prepare('SELECT * FROM path_purge WHERE id=?1').bind(id)
+	const prior = await dbFirst<{ cache_id: number }>(
+		db.prepare('SELECT cache_id FROM path_purge WHERE id=?1').bind(id)
 	);
 	if (prior && prior.cache_id !== cacheId)
 		throw new Error('Purge operation belongs to another cache');
@@ -234,8 +234,8 @@ export async function applyPurge(
 		]);
 	}
 	const confirmed = await finishPurgeOperation(env, ctx, id);
-	const operation = await dbFirst<Operation>(
-		db.prepare('SELECT * FROM path_purge WHERE id=?1').bind(id)
+	const operation = await dbFirst<{ removed: number }>(
+		db.prepare('SELECT removed FROM path_purge WHERE id=?1').bind(id)
 	);
 	return { removed: operation!.removed, pending_purge: !confirmed };
 }

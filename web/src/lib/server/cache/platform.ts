@@ -23,7 +23,7 @@ export type ExecutionContext = App.Platform['ctx'] & {
 			enqueuePurgeTags(tags: string[]): Promise<{ confirmed: boolean }>;
 			/** Raw eviction for the purge coordinator; never throws. */
 			purgeBatch(tags: string[]): Promise<PurgeResult>;
-			replayJournals(): Promise<void>;
+			replayJournals(opts?: { purges?: boolean; repairs?: boolean }): Promise<void>;
 			processChunkRepair(key: string): Promise<void>;
 		};
 	};

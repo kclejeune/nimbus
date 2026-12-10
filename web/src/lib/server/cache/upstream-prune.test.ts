@@ -48,13 +48,14 @@ function observe(
 			values = args as (number | string)[];
 			return bind(...args);
 		};
-		if (sql.includes('AS expired') || sql.startsWith('DELETE FROM upstream_check')) {
+		const isScan = sql.startsWith('SELECT upstream_id, store_path_hash, present');
+		if (isScan || sql.startsWith('DELETE FROM upstream_check')) {
 			const plan = () => {
 				const params = Object.fromEntries(values.map((v, i) => [String(i + 1), v]));
 				const rows = f.sqlite.prepare('EXPLAIN QUERY PLAN ' + sql).all(params);
 				plans.push(String(rows.find((r) => String(r.detail).includes('upstream_check'))?.detail));
 			};
-			if (sql.includes('AS expired')) {
+			if (isScan) {
 				const all = stmt.all.bind(stmt);
 				stmt.all = async <T>() => {
 					plan();

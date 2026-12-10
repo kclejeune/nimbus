@@ -334,8 +334,12 @@ it('checkpoints a completed cache before yielding and skips its graph on resume'
 	});
 	await continueScheduledGc(f.env);
 	expect(f.job()).toBeNull();
-	// Only the second cache's retention query runs, with no repeat of detached work.
-	expect(queries.filter((q) => q.startsWith('WITH RECURSIVE keep(id)'))).toHaveLength(1);
+	// Cache 1 is not re-visited, and the empty second cache skips the recursive
+	// closure CTE entirely after its candidate pre-check.
+	expect(queries.filter((q) => q.startsWith('WITH RECURSIVE keep(id)'))).toHaveLength(0);
+	expect(
+		queries.filter((q) => q.includes('COALESCE(last_accessed_at, created_at) < ?2'))
+	).toHaveLength(1);
 });
 
 it.each([false, true])(
@@ -480,7 +484,7 @@ it('checkpoints orphan preparation and bounded chunk batches without repeating t
 			stmt.all = async <T>() => {
 				const r = await all<T>();
 				if (preparation) preparations++;
-				r.meta.duration = preparation ? 1100 : 100;
+				r.meta.duration = preparation || (r.meta.changes ?? 0) > 1 ? 1100 : 100;
 				return r;
 			};
 		}
@@ -719,7 +723,7 @@ it('rotates bounded integrity probes across nights without starving later hashes
 	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
 		const stmt = prepare(sql);
 		if (sql.includes('SELECT r.ref_hash AS h')) {
-			expect(sql).toContain('r.ref_hash <= ?2');
+			expect(sql).toContain('json_each(?1)');
 			const all = stmt.all.bind(stmt);
 			stmt.all = async <T>() => {
 				queries++;
