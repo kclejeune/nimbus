@@ -147,12 +147,14 @@ export async function revokeUserToken(
 	tokenId: string,
 	ownerId: string,
 	actorId: string
-): Promise<void> {
-	await db
+): Promise<boolean> {
+	const res = await db
 		.prepare('UPDATE api_token SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3')
 		.bind(Math.floor(Date.now() / 1000), tokenId, ownerId)
 		.run();
+	if ((res.meta?.changes ?? 0) === 0) return false;
 	await writeAudit(db, { userId: actorId, action: 'token.revoke', target: tokenId });
+	return true;
 }
 
 /** Tombstone a user's token ids; batch it with deleting their api_token rows

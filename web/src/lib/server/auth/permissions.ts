@@ -193,9 +193,11 @@ export async function loadEffectiveAccess(
 	const { results } = await db
 		.prepare(
 			`SELECT pattern, actions FROM permission_grant
-			 WHERE (subject_type = 'user' AND subject_id = ?1)
-			    OR (subject_type = 'group' AND subject_id IN
-			        (SELECT group_id FROM group_member WHERE user_id = ?1))`
+			 WHERE subject_type = 'user' AND subject_id = ?1
+			 UNION ALL
+			 SELECT g.pattern, g.actions FROM permission_grant g
+			 JOIN group_member m ON m.group_id = g.subject_id
+			 WHERE g.subject_type = 'group' AND m.user_id = ?1`
 		)
 		.bind(user.id)
 		.all<GrantRow>();

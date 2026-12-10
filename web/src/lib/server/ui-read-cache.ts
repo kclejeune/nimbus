@@ -66,10 +66,18 @@ export async function uiRead<T>(
 	) as Promise<UiSnapshot<T>>;
 }
 
-export function invalidateUiReads(db: D1Database): void {
+export function invalidateUiReads(db: D1Database, prefixes?: string[]): void {
 	const state = states.get(db);
 	if (!state) return;
+	if (!prefixes || prefixes.length === 0) {
+		state.generation++;
+		state.memo.clear();
+		state.last.clear();
+		return;
+	}
 	state.generation++;
-	state.memo.clear();
-	state.last.clear();
+	for (const prefix of prefixes) {
+		state.memo.clearPrefix(prefix);
+		state.last.clearPrefix(prefix);
+	}
 }

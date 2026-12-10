@@ -26,8 +26,7 @@ export interface IngestRow {
 type Queryable = Pick<D1Database | D1DatabaseSession, 'prepare'>;
 
 const FROM = `FROM object o
-	 JOIN nar n ON n.id = o.nar_id
-	 JOIN chunkref cr ON cr.nar_id = n.id
+	 JOIN chunkref cr ON cr.nar_id = o.nar_id
 	 JOIN chunk ch ON ch.id = cr.chunk_id`;
 
 const UNTIL_KEY = 'ingest_rollup_until';
@@ -99,9 +98,16 @@ export async function refreshIngestRollup(db: D1Database, now = new Date()): Pro
 		db.prepare('DELETE FROM ingest_day'),
 		db
 			.prepare(
-				`INSERT INTO ingest_day (day, paths, bytes)
-				 SELECT date(o.created_at), COUNT(DISTINCT o.id), COALESCE(SUM(ch.file_size), 0)
-				 ${FROM}
+				`WITH nar_bytes AS (
+				   SELECT cr.nar_id, COALESCE(SUM(ch.file_size), 0) AS bytes
+				   FROM chunkref cr
+				   JOIN chunk ch ON ch.id = cr.chunk_id
+				   GROUP BY cr.nar_id
+				 )
+				 INSERT INTO ingest_day (day, paths, bytes)
+				 SELECT date(o.created_at), COUNT(*), COALESCE(SUM(nb.bytes), 0)
+				 FROM object o
+				 JOIN nar_bytes nb ON nb.nar_id = o.nar_id
 				 WHERE o.created_at < ?1
 				 GROUP BY 1`
 			)

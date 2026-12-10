@@ -15,6 +15,7 @@ import {
 	isTransientD1Error,
 	PARAM_BATCH,
 	pruneRevokedTokens,
+	readSession,
 	dbBatch
 } from './db';
 import { sleep, type ExecutionContext } from './platform';
@@ -1057,6 +1058,82 @@ export async function rootsProtecting(
 	return results;
 }
 
+/**
+ * Combined ancestor inspection for the path detail page: walks up
+ * `object_ref.child_id` ONCE to collect both any protecting gc_roots and
+ * whether a qualifying live/fresh ancestor exists (avoiding two identical
+ * recursive CTE traversals).
+ */
+export async function inspectPathAncestors(
+	db: D1,
+	cacheId: number,
+	objectId: number,
+	opts: { checkPins: boolean; checkAncestor: boolean; ancestorCutoffIso: string | null }
+): Promise<{ roots: ProtectingRoot[]; hasQualifyingAncestor: boolean }> {
+	if (!opts.checkPins && !opts.checkAncestor) {
+		return { roots: [], hasQualifyingAncestor: false };
+	}
+	const { results } = await db
+		.prepare(
+			`WITH RECURSIVE anc(id) AS (
+			   SELECT ?2
+			   UNION
+			   SELECT r.object_id FROM anc a JOIN object_ref r ON r.child_id = a.id
+			 )
+			 SELECT 'root' AS kind, o.store_path_hash AS hash, o.store_path, pn.name AS pin_name
+			 FROM anc
+			 JOIN object o ON o.id = anc.id AND o.cache_id = ?1
+			 JOIN gc_root g ON g.cache_id = ?1 AND g.store_path_hash = o.store_path_hash
+			 LEFT JOIN pin pn ON pn.id = g.pin_id
+			 WHERE ?3 = 1
+			 UNION ALL
+			 SELECT 'anc' AS kind, '' AS hash, '' AS store_path, NULL AS pin_name
+			 WHERE ?4 = 1 AND EXISTS (
+			   SELECT 1 FROM object o
+			    WHERE o.id IN (SELECT id FROM anc) AND o.id <> ?2
+			      AND o.detached_at IS NULL
+			      AND (?5 IS NULL OR COALESCE(o.last_accessed_at, o.created_at) >= ?5)
+			 )`
+		)
+		.bind(
+			cacheId,
+			objectId,
+			opts.checkPins ? 1 : 0,
+			opts.checkAncestor ? 1 : 0,
+			opts.ancestorCutoffIso
+		)
+		.all<{ kind: string; hash: string; store_path: string; pin_name: string | null }>();
+
+	const roots: ProtectingRoot[] = [];
+	const seen = new Set<string>();
+	let hasQualifyingAncestor = false;
+	for (const row of results) {
+		if (row.kind === 'anc') {
+			hasQualifyingAncestor = true;
+		} else {
+			const key = `${row.hash}\0${row.store_path}\0${row.pin_name ?? ''}`;
+			if (!seen.has(key)) {
+				seen.add(key);
+				roots.push({ hash: row.hash, store_path: row.store_path, pin_name: row.pin_name });
+			}
+		}
+	}
+	return { roots, hasQualifyingAncestor };
+}
+
+/** Whether `syncObjectRefs` has unprocessed objects past its watermark. */
+export async function hasUnsyncedObjectRefs(db: D1): Promise<boolean> {
+	const bounds = await db
+		.prepare(
+			'SELECT COALESCE(' +
+				`(SELECT CAST(value AS INTEGER) FROM server_config WHERE key = '${REF_SYNC_WATERMARK_KEY}'), ` +
+				'(SELECT COALESCE(MAX(object_id), 0) FROM object_ref)) AS watermark, ' +
+				'COALESCE((SELECT MAX(id) FROM object), 0) AS max_id'
+		)
+		.first<{ watermark: number; max_id: number }>();
+	return !!bounds && bounds.watermark < bounds.max_id;
+}
+
 interface DoomedRow {
 	id: number;
 	store_path_hash: string;
@@ -1500,8 +1577,9 @@ async function refreshAllGcRootStats(
  */
 export async function listGcRoots(env: Env, cacheId: number): Promise<GcRootInfo[]> {
 	const db = env.ATTIC_DB;
+	const read = readSession(db);
 	const roots = (
-		await db
+		await read
 			.prepare(
 				'SELECT g.store_path_hash, g.note, g.created_at, g.closure_objects, g.closure_bytes, ' +
 					'g.stats_at, p.name AS pin_name, p.keep_revisions ' +
@@ -1521,11 +1599,33 @@ export async function listGcRoots(env: Env, cacheId: number): Promise<GcRootInfo
 			}>()
 	).results;
 
+	// For empty-closure roots that already have stats_at, check in one batched
+	// replica query whether their store_path_hash actually landed in `object`
+	// before triggering a primary write + recursive CTE recomputation.
+	const emptyHashes = [
+		...new Set(
+			roots
+				.filter((r) => r.stats_at != null && (r.closure_objects ?? 0) === 0)
+				.map((r) => r.store_path_hash)
+		)
+	];
+	const nowPresent = new Set<string>();
+	if (emptyHashes.length > 0) {
+		const { results } = await read
+			.prepare(
+				'SELECT store_path_hash FROM object WHERE cache_id = ?1 ' +
+					'AND store_path_hash IN (SELECT value FROM json_each(?2))'
+			)
+			.bind(cacheId, JSON.stringify(emptyHashes))
+			.all<{ store_path_hash: string }>();
+		for (const row of results) nowPresent.add(row.store_path_hash);
+	}
+
 	return Promise.all(
 		roots.map(async (root) => {
 			let objects = root.closure_objects ?? 0;
 			let bytes = root.closure_bytes ?? 0;
-			if (root.stats_at == null || objects === 0) {
+			if (root.stats_at == null || (objects === 0 && nowPresent.has(root.store_path_hash))) {
 				({ objects, bytes } = await refreshGcRootStats(db, cacheId, root.store_path_hash));
 			}
 			return {
@@ -1589,20 +1689,46 @@ export async function listPins(env: Env, cacheId: number): Promise<PinInfo[]> {
 	return [...pins.values()];
 }
 
-/** The full closure of one store path within a cache (ids only). */
-const CLOSURE_IDS_SQL =
+/** The full union closure of one or more store paths within a cache (ids only). */
+const CLOSURES_IDS_SQL =
 	'WITH RECURSIVE cl(id) AS (' +
-	'  SELECT id FROM object WHERE cache_id = ?1 AND store_path_hash = ?2' +
+	'  SELECT id FROM object WHERE cache_id = ?1 AND store_path_hash IN (SELECT value FROM json_each(?2))' +
 	closureStep('cl') +
 	') SELECT id FROM cl';
 
 /**
- * Remove a store path: mark its closure detached, then immediately reap
- * whatever nothing live can still reach (with an edge purge). Removal never
- * breaks another path's closure — detached-but-referenced objects keep
+ * Remove one or more store paths: mark their closures detached, then immediately
+ * reap whatever nothing live can still reach (with one edge purge). Removal
+ * never breaks another path's closure — detached-but-referenced objects keep
  * serving and are reaped by later GC runs once their last referrer goes.
  * Pinned paths are left alone (unpin first). Returns detached/reaped counts.
  */
+export async function detachClosures(
+	env: Env,
+	ctx: ExecutionContext | undefined,
+	cacheId: number,
+	cacheName: string,
+	hashes: string[]
+): Promise<{ detached: number; reaped: number }> {
+	if (hashes.length === 0) return { detached: 0, reaped: 0 };
+	const db = env.ATTIC_DB;
+	// Closure CTEs only see edges the ref-sync pass has processed; sync once
+	// so recently pushed objects are linked (watermark makes this cheap).
+	await syncObjectRefs(db);
+	const marked = await db
+		.prepare(
+			`UPDATE object SET detached_at = ?3 WHERE id IN (${CLOSURES_IDS_SQL}) ` +
+				'AND detached_at IS NULL ' +
+				'AND store_path_hash NOT IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)'
+		)
+		.bind(cacheId, JSON.stringify(hashes), new Date().toISOString())
+		.run();
+
+	const result = await reapDetachedForCache(db, cacheId, cacheName);
+	await purgeTagsBestEffort(ctx, result.tags);
+	return { detached: marked.meta.changes ?? 0, reaped: result.count };
+}
+
 export async function detachClosure(
 	env: Env,
 	ctx: ExecutionContext | undefined,
@@ -1610,22 +1736,7 @@ export async function detachClosure(
 	cacheName: string,
 	hash: string
 ): Promise<{ detached: number; reaped: number }> {
-	const db = env.ATTIC_DB;
-	// Closure CTEs only see edges the ref-sync pass has processed; sync first
-	// so recently pushed objects are linked (watermark makes this cheap).
-	await syncObjectRefs(db);
-	const marked = await db
-		.prepare(
-			`UPDATE object SET detached_at = ?3 WHERE id IN (${CLOSURE_IDS_SQL}) ` +
-				'AND detached_at IS NULL ' +
-				'AND store_path_hash NOT IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)'
-		)
-		.bind(cacheId, hash, new Date().toISOString())
-		.run();
-
-	const result = await reapDetachedForCache(db, cacheId, cacheName);
-	await purgeTagsBestEffort(ctx, result.tags);
-	return { detached: marked.meta.changes ?? 0, reaped: result.count };
+	return detachClosures(env, ctx, cacheId, cacheName, [hash]);
 }
 
 /**

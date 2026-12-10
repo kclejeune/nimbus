@@ -32,9 +32,9 @@ export async function processChunkRepair(
 		// object and the job, and let the failure surface.
 		if (job.old_key) {
 			const live = await db.dbFirst(
-				env.ATTIC_DB.prepare('SELECT 1 FROM chunk WHERE remote_file_id = ?1 LIMIT 1').bind(
-					job.old_key
-				)
+				env.ATTIC_DB.prepare(
+					'SELECT 1 FROM chunk WHERE id = ?1 AND remote_file_id = ?2 LIMIT 1'
+				).bind(job.chunk_id, job.old_key)
 			);
 			if (live) throw new Error(`Repair retirement still references ${job.old_key}`);
 			await withR2Retry(() => env.CACHE_BUCKET.delete(job.old_key!));

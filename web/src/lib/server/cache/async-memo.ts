@@ -20,6 +20,15 @@ export class AsyncMemo<V> {
 	) {
 		this.values = new TtlMemo(ttl, capacity);
 	}
+	clearPrefix(prefix: string): void {
+		for (const [key, slot] of this.loads) {
+			if (key.startsWith(prefix)) {
+				slot.cleared = true;
+				this.loads.delete(key);
+			}
+		}
+		this.values.clearPrefix(prefix);
+	}
 	clear(key?: string): void {
 		if (key === undefined) {
 			for (const slot of this.loads.values()) slot.cleared = true;

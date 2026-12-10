@@ -123,7 +123,19 @@ export const handle: Handle = async ({ event, resolve }) => {
 				(name) => event.url.searchParams.has('/' + name)
 			)
 		)
-	)
-		invalidateUiReads(env.ATTIC_DB);
+	) {
+		if (
+			routeId?.startsWith('/(app)/tokens') ||
+			routeId?.startsWith('/(app)/(team)/users') ||
+			routeId?.startsWith('/(app)/(team)/groups') ||
+			routeId?.startsWith('/cli')
+		) {
+			invalidateUiReads(env.ATTIC_DB, ['pending-users']);
+		} else if (routeId?.startsWith('/(app)/caches')) {
+			invalidateUiReads(env.ATTIC_DB, ['cache-sizes', 'recent:', 'instance-stats', 'ingest:']);
+		} else {
+			invalidateUiReads(env.ATTIC_DB);
+		}
+	}
 	return response;
 };

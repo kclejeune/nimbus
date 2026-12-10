@@ -20,33 +20,72 @@ export const GET: RequestHandler = async ({ url, platform, locals }) => {
 	// Keystroke-driven (debounced client-side): keep it on a replica.
 	const read = readSession(db);
 	const like = likeTerm(q);
-	// Never matches unless q could be the start of a nix-base32 hash.
-	const hashPrefix = /^[0-9a-z]{4,32}$/.test(q) ? `${q}%` : '';
+	// Never matches unless q could be the start of a nix-base32 hash
+	// (alphabet excludes e, o, t, u).
+	const hashLower = q.toLowerCase();
+	const isHashPrefix = /^[0-9a-df-np-sv-z]{4,32}$/.test(hashLower);
+	const isFullHash = isHashPrefix && hashLower.length === 32;
+	const hashUpper = isHashPrefix
+		? hashLower.slice(0, -1) + String.fromCharCode(hashLower.charCodeAt(hashLower.length - 1) + 1)
+		: '';
 	const isAdmin = locals.user!.role === 'admin';
 
 	// Only the path search waits on the cache scope; people and groups don't.
 	const scope = browsableCaches(locals, db, read);
 	const [inScope, paths, users, groups] = await Promise.all([
 		scope.then((s) => s.caches),
-		scope.then(({ caches }) =>
-			caches.length === 0
-				? []
-				: read
-						.prepare(
-							`SELECT o.store_path, o.store_path_hash, c.name AS cache_name
-							 FROM object o JOIN cache c ON c.id = o.cache_id
-							 WHERE o.cache_id ${IN_IDS}
-							   AND (substr(o.store_path, instr(o.store_path, o.store_path_hash) + 33)
-							          LIKE ?2 ESCAPE '\\'
-							        OR o.store_path_hash LIKE ?3 ESCAPE '\\')
-							 ORDER BY o.created_at DESC LIMIT 8`
-						)
-						// Match the name after `<hash>-`, not inside the random hash —
-						// except as a prefix, for someone pasting a hash.
-						.bind(JSON.stringify(caches.map((c) => c.id)), like, hashPrefix)
-						.all<{ store_path: string; store_path_hash: string; cache_name: string }>()
-						.then((r) => r.results)
-		),
+		scope.then(async ({ caches }) => {
+			if (caches.length === 0) return [];
+			const ids = JSON.stringify(caches.map((c) => c.id));
+			type Row = { store_path: string; store_path_hash: string; cache_name: string };
+			// Full 32-char hash: indexed exact lookup only, no table scan.
+			if (isFullHash) {
+				const { results } = await read
+					.prepare(
+						`SELECT o.store_path, o.store_path_hash, c.name AS cache_name
+						 FROM object o JOIN cache c ON c.id = o.cache_id
+						 WHERE o.cache_id ${IN_IDS} AND o.store_path_hash = ?2
+						 ORDER BY o.created_at DESC LIMIT 8`
+					)
+					.bind(ids, hashLower)
+					.all<Row>();
+				return results;
+			}
+			// Split hash-prefix (indexed range on idx_object_cache_hash) from
+			// name LIKE so an OR predicate never prevents the index lookup.
+			if (isHashPrefix) {
+				const { results } = await read
+					.prepare(
+						`SELECT store_path, store_path_hash, cache_name FROM (
+						   SELECT o.store_path, o.store_path_hash, c.name AS cache_name, o.created_at
+						   FROM object o JOIN cache c ON c.id = o.cache_id
+						   WHERE o.cache_id ${IN_IDS}
+						     AND o.store_path_hash >= ?2 AND o.store_path_hash < ?3
+						   UNION
+						   SELECT o.store_path, o.store_path_hash, c.name AS cache_name, o.created_at
+						   FROM object o JOIN cache c ON c.id = o.cache_id
+						   WHERE o.cache_id ${IN_IDS}
+						     AND substr(o.store_path, instr(o.store_path, o.store_path_hash) + 33)
+						         LIKE ?4 ESCAPE '\\'
+						 ) ORDER BY created_at DESC LIMIT 8`
+					)
+					.bind(ids, hashLower, hashUpper, like)
+					.all<Row>();
+				return results;
+			}
+			const { results } = await read
+				.prepare(
+					`SELECT o.store_path, o.store_path_hash, c.name AS cache_name
+					 FROM object o JOIN cache c ON c.id = o.cache_id
+					 WHERE o.cache_id ${IN_IDS}
+					   AND substr(o.store_path, instr(o.store_path, o.store_path_hash) + 33)
+					       LIKE ?2 ESCAPE '\\'
+					 ORDER BY o.created_at DESC LIMIT 8`
+				)
+				.bind(ids, like)
+				.all<Row>();
+			return results;
+		}),
 		isAdmin
 			? read
 					.prepare(

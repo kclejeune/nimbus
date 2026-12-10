@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mulberry32, testDatabase } from './cache/test-db';
-import { countAcrossCaches, newestAcrossCaches } from './store-paths';
+import { countAcrossCaches, newestAcrossCaches, queryStorePaths } from './store-paths';
 
 // Reference oracle: sort the whole scope, then page.
 const NAIVE_SQL = `SELECT o.store_path, o.store_path_hash, o.created_at, n.nar_size, c.name AS cache_name
@@ -8,7 +8,7 @@ const NAIVE_SQL = `SELECT o.store_path, o.store_path_hash, o.created_at, n.nar_s
  JOIN cache c ON c.id = o.cache_id
  JOIN nar n ON n.id = o.nar_id
  WHERE o.cache_id IN (SELECT value FROM json_each(?))
- ORDER BY o.created_at DESC, o.store_path ASC
+ ORDER BY o.created_at DESC, o.id DESC
  LIMIT ? OFFSET ?`;
 
 function seed(rand: () => number) {
@@ -72,5 +72,29 @@ describe('newestAcrossCaches', () => {
 		expect(await countAcrossCaches(db, [1, 3])).toBe(n([1, 3]));
 		expect(await countAcrossCaches(db, [])).toBe(0);
 		expect(await newestAcrossCaches(db, [], 6)).toEqual([]);
+	});
+
+	it('streams per-cache newest rows from idx_object_cache_created without temp B-tree', async () => {
+		const { sqlite, db } = seed(mulberry32(7));
+		const innerPlan = sqlite
+			.prepare(
+				`EXPLAIN QUERY PLAN
+				 SELECT id FROM object WHERE cache_id = 1
+				 ORDER BY created_at DESC, id DESC LIMIT 10`
+			)
+			.all()
+			.map((r) => String(r.detail))
+			.join('\n');
+		expect(innerPlan).toContain('idx_object_cache_created');
+		expect(innerPlan).not.toContain('TEMP B-TREE');
+
+		const { paths } = await queryStorePaths(db, 'cache1', {
+			sort: 'date',
+			dir: 'desc',
+			q: '',
+			limit: 5,
+			offset: 0
+		});
+		expect(paths.length).toBeLessThanOrEqual(5);
 	});
 });

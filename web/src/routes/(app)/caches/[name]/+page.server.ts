@@ -6,8 +6,8 @@ import {
 	queryStorePaths,
 	countStorePaths
 } from '$lib/server/store-paths';
-import { detachClosure } from '$lib/server/cache/gc';
-import { STORE_PATH_HASH_RE } from '$lib/server/cache/db';
+import { detachClosures } from '$lib/server/cache/gc';
+import { readSession, STORE_PATH_HASH_RE } from '$lib/server/cache/db';
 import { canOnCache } from '$lib/server/auth/permissions';
 import { requireCachePermission } from '$lib/server/auth/guard';
 import { getCache, requireCacheBrowse } from '$lib/server/cache/cache-page';
@@ -24,11 +24,12 @@ export const load: PageServerLoad = async ({ platform, params, url, locals }) =>
 	const { cache, access } = await requireCacheBrowse(locals, db, params.name);
 	// Pinning (retention) is the layout's cacheViewer.canConfigure.
 	const canDelete = canOnCache(access, 'd', params.name);
+	const read = readSession(db);
 
 	const [{ paths, hasMore }, total, pinned] = await Promise.all([
-		queryStorePaths(db, params.name, { sort, dir, q, limit: PATHS_PAGE_SIZE, offset: 0 }),
-		countStorePaths(db, params.name, q),
-		db
+		queryStorePaths(read, params.name, { sort, dir, q, limit: PATHS_PAGE_SIZE, offset: 0 }),
+		countStorePaths(read, params.name, q),
+		read
 			.prepare('SELECT store_path_hash FROM gc_root WHERE cache_id = ?1')
 			.bind(cache.id)
 			.all<{ store_path_hash: string }>()
@@ -120,20 +121,16 @@ export const actions: Actions = {
 
 		// Detach, not delete: anything still referenced by another path keeps
 		// serving (a removal must never break someone else's closure) and is
-		// reaped by GC once its last referrer goes. One path at a time, so each
-		// detach sees the effects of the ones before it.
+		// reaped by GC once its last referrer goes. Batch all selected hashes
+		// into one ref-sync, one closure mark, one reap pass, and one purge.
 		const cacheId = await cacheIdByName(platform.env.ATTIC_DB, params.name);
-		let pruned = 0;
-		for (const hash of parsed.hashes) {
-			const { reaped } = await detachClosure(
-				platform.env,
-				platform.ctx,
-				cacheId,
-				params.name,
-				hash
-			);
-			pruned += reaped;
-		}
+		const { reaped: pruned } = await detachClosures(
+			platform.env,
+			platform.ctx,
+			cacheId,
+			params.name,
+			parsed.hashes
+		);
 		return { pruned };
 	}
 };
