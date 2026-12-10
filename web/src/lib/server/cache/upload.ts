@@ -19,12 +19,12 @@ import type { D1Database, D1PreparedStatement, R2ObjectBody } from '@cloudflare/
 import { errorResponse, jsonResponse as json } from '../attic/http';
 import { FastCdcChunker, NAR_CHUNK_THRESHOLD, chunkBuffer } from './chunking';
 import {
-	compressBuffer,
+	compressRawBytes,
 	extensionFor,
 	initZstd,
 	uploadCompressionFor,
 	withWasmSlot,
-	zstdDecompress,
+	zstdDecompressWith,
 	type CompressionKind
 } from './compression';
 import { countRetry, measure, uploadShape } from './latency';
@@ -45,7 +45,7 @@ import {
 	type ExecutionContext
 } from './platform';
 import { invalidateAfterUpload } from './store';
-import { bodyDeadline, isRecord, readWithTimeout } from '../request-body';
+import { bodyDeadline, bodyWatchdog, isRecord } from '../request-body';
 import { AdmissionError, requireStorageBudget } from './admission';
 import { CACHE_NAME_RE } from '$lib/utils';
 
@@ -72,7 +72,7 @@ const MAX_NAR_CHUNKS = 2000;
  * dedup/PUT round-trips overlap. zstd itself is synchronous and single-
  * threaded, so compression never interleaves.
  */
-const STREAM_CONCURRENT_CHUNKS = 1;
+const STREAM_CONCURRENT_CHUNKS = 2;
 
 // Upload admission covers input buffering through R2 persistence. The budget
 // is two full slots — a streamed or unknown-length body holds at most one raw
@@ -322,11 +322,11 @@ async function verifyPossession(
 		const hasher = newDigestStream();
 		hasher.digest.catch(() => {});
 		const reader = body.getReader();
-		const deadline = bodyDeadline();
+		const watchdog = bodyWatchdog(reader, bodyDeadline());
 		const writer = hasher.getWriter();
 		try {
 			for (;;) {
-				const { done, value } = await readWithTimeout(reader, deadline);
+				const { done, value } = await watchdog.read(() => reader.read());
 				if (done) break;
 				await writer.write(value as BufferSource);
 			}
@@ -337,6 +337,7 @@ async function verifyPossession(
 			await writer.abort(e).catch(() => {});
 			throw e;
 		} finally {
+			watchdog.close();
 			reader.releaseLock();
 			writer.releaseLock();
 		}
@@ -399,17 +400,18 @@ function deferTo(ctx: ExecutionContext | undefined): Defer | undefined {
 async function publishThenRelease<T>(
 	defer: Defer | undefined,
 	publish: () => Promise<T>,
-	release: () => Promise<void>
+	releaseOnSuccess: () => Promise<void>,
+	releaseOnFailure: () => Promise<void> = releaseOnSuccess
 ): Promise<T> {
 	let published: T;
 	try {
 		published = await publish();
 	} catch (e) {
-		await release();
+		await releaseOnFailure();
 		throw e;
 	}
-	if (defer) defer(release());
-	else await release();
+	if (defer) defer(releaseOnSuccess());
+	else await releaseOnSuccess();
 	return published;
 }
 
@@ -510,7 +512,9 @@ async function processNarChunk(
 	kind: CompressionKind,
 	raw: Uint8Array
 ): Promise<NarChunkRecord> {
-	const hash = toHex(await crypto.subtle.digest('SHA-256', raw as BufferSource));
+	let rawBuf: Uint8Array | null = raw;
+	const rawLength = rawBuf.length;
+	const hash = toHex(await crypto.subtle.digest('SHA-256', rawBuf as BufferSource));
 
 	// Same probe-before-lock as tryLockNarProbed (which owns the rationale);
 	// a stale replica miss re-stores content-addressed bytes that the
@@ -524,27 +528,32 @@ async function processNarChunk(
 			locked: true,
 			fresh: false,
 			hash,
-			size: raw.length,
+			size: rawLength,
 			fileHash: existing.file_hash,
 			fileSize: existing.file_size
 		};
 	}
 
-	const compressed = await withWasmSlot(() => compressBuffer(raw, kind, hash));
+	const data = kind === 'none' ? rawBuf : await withWasmSlot(() => compressRawBytes(rawBuf!, kind));
+	// Release the raw chunk reference before hashing/staging/PUT so concurrent
+	// chunks in handleStreamingUpload don't retain old raw buffers.
+	rawBuf = null;
+	const fileHash =
+		kind === 'none' ? hash : toHex(await crypto.subtle.digest('SHA-256', data as BufferSource));
 	const key = versionedKey('chunk', hash, kind);
 	const stored = await storeChunk(
 		env,
 		{
 			state: 'P',
 			chunk_hash: `sha256:${hash}`,
-			chunk_size: raw.length,
-			file_hash: compressed.fileHash,
-			file_size: compressed.fileSize,
+			chunk_size: rawLength,
+			file_hash: fileHash,
+			file_size: data.length,
 			compression: kind,
 			remote_file: remoteFileJson(key),
 			remote_file_id: key
 		},
-		compressed.data
+		data
 	);
 	recordStoreWrite(env, {
 		deduplicated: stored.state === 'V',
@@ -555,7 +564,7 @@ async function processNarChunk(
 		locked: true,
 		fresh: stored.state !== 'V',
 		hash,
-		size: raw.length,
+		size: rawLength,
 		fileHash: stored.file_hash,
 		fileSize: stored.file_size,
 		key
@@ -581,29 +590,32 @@ async function linkChunkedNar(
 ): Promise<void> {
 	const d1 = env.ATTIC_DB;
 	const fresh = [...new Set(records.filter((r) => r.fresh).map((r) => r.chunkId))];
+	const refs = records.map((record, seq) => ({
+		seq,
+		chunkId: record.chunkId,
+		chunkHash: `sha256:${record.hash}`
+	}));
 	// Staged chunks may be shared with another upload; GC owns their R2
 	// cleanup, so only the NAR (inside publishNar) is rolled back on failure.
 	await publishThenRelease(
 		defer,
 		() =>
 			publishNar(d1, info, cacheId, narSize, kind, records.length, (ref) => [
-				...fresh.map((id) => db.publishChunkStmt(d1, id)),
-				...records.map((record, seq) =>
-					db.insertChunkRefStmt(d1, ref, seq, record.chunkId, `sha256:${record.hash}`, kind)
-				)
+				...db.publishChunksStmts(d1, fresh),
+				...db.insertChunkRefsStmts(d1, ref, refs, kind)
 			]),
-		settleHolds(env, chunkSettlements(records))
+		settleHolds(env, chunkSettlements(records, false)),
+		settleHolds(env, chunkSettlements(records, true))
 	);
 }
 
 /**
  * Insert the nar row, run `link` against it, attach the object and mark the
  * NAR valid — all in one D1 batch (one transaction, one primary round trip)
- * addressing the new row by hash. A link too large for one batch commits
- * the first window, reads the id it returned and runs the rest by id, since
- * across transactions the by-hash form could pick up a concurrent identical
- * upload's row. A failed first window leaves nothing behind; a failure after
- * it (later window, refused attachment) marks the NAR 'D' for GC.
+ * addressing the new row by hash. When everything fits in one atomic batch,
+ * the nar row inserts directly as 'V' (avoiding a same-txn 'P'->'V' update).
+ * A link too large for one batch commits the first window as 'P', reads the
+ * id it returned and runs the rest by id, marking 'V' in the final window.
  */
 async function publishNar(
 	d1: D1Database,
@@ -615,27 +627,42 @@ async function publishNar(
 	link: (ref: db.NarRef) => D1PreparedStatement[]
 ): Promise<number> {
 	const object = newObjectFrom(info, cacheId, 0);
-	const stmts = (ref: db.NarRef) => [
-		...link(ref),
-		db.updateNarStateStmt(d1, ref, 'V'),
-		db.insertObjectStmt(d1, object, ref)
-	];
-	const byHash = [
-		db.insertNarStmt(d1, {
-			state: 'P',
-			nar_hash: info.nar_hash,
-			nar_size: narSize,
-			compression,
-			num_chunks: numChunks
-		}),
-		...stmts({ pendingHash: info.nar_hash })
-	];
+	const byHashLinks = link({ pendingHash: info.nar_hash });
+	const singleBatch = 1 + byHashLinks.length + 1 <= db.STMT_BATCH;
+	const byHash = singleBatch
+		? [
+				db.insertNarStmt(d1, {
+					state: 'V',
+					nar_hash: info.nar_hash,
+					nar_size: narSize,
+					compression,
+					num_chunks: numChunks
+				}),
+				...byHashLinks,
+				db.insertObjectStmt(d1, object, { pendingHash: info.nar_hash })
+			]
+		: [
+				db.insertNarStmt(d1, {
+					state: 'P',
+					nar_hash: info.nar_hash,
+					nar_size: narSize,
+					compression,
+					num_chunks: numChunks
+				}),
+				...byHashLinks,
+				db.updateNarStateStmt(d1, { pendingHash: info.nar_hash }, 'V'),
+				db.insertObjectStmt(d1, object, { pendingHash: info.nar_hash })
+			];
 	const results = await db.dbBatch(d1, byHash.slice(0, db.STMT_BATCH));
 	const narId = db.insertedNarId(results[0]);
 	try {
-		if (byHash.length > db.STMT_BATCH) {
+		if (!singleBatch) {
 			// The first window held the INSERT plus STMT_BATCH - 1 statements.
-			const rest = stmts(narId).slice(db.STMT_BATCH - 1);
+			const rest = [
+				...link(narId),
+				db.updateNarStateStmt(d1, narId, 'V'),
+				db.insertObjectStmt(d1, object, narId)
+			].slice(db.STMT_BATCH - 1);
 			results.push(...(await db.runBatched(d1, rest)));
 		}
 		const objectResult = results[results.length - 1];
@@ -672,8 +699,13 @@ async function releaseChunkLocks(env: Env, records: NarChunkRecord[]): Promise<v
 	await settleHolds(env, chunkSettlements(records))();
 }
 
-function chunkSettlements(records: NarChunkRecord[]): { id: number; publish: boolean }[] {
-	return records.filter((r) => r.locked).map((r) => ({ id: r.chunkId, publish: r.fresh }));
+function chunkSettlements(
+	records: NarChunkRecord[],
+	publishFresh = true
+): { id: number; publish: boolean }[] {
+	return records
+		.filter((r) => r.locked)
+		.map((r) => ({ id: r.chunkId, publish: publishFresh && r.fresh }));
 }
 
 const settleHolds = (env: Env, held: { id: number; publish: boolean }[]) => () =>
@@ -689,16 +721,17 @@ async function createUploadRows(
 		compression: string;
 		fileSize: number;
 		chunkId: number;
+		fresh: boolean;
 	}
 ): Promise<Response> {
 	const d1 = env.ATTIC_DB;
 	// The staged chunk owns the R2 key; on failure GC handles rollback without
 	// a check-then-delete race against another upload adopting these bytes.
 	await publishNar(d1, info, cacheId, opts.narSize, opts.compression, 1, (ref) => [
-		db.publishChunkStmt(d1, opts.chunkId),
+		...(opts.fresh ? [db.publishChunkStmt(d1, opts.chunkId)] : []),
 		db.insertChunkRefStmt(d1, ref, 0, opts.chunkId, info.nar_hash, opts.compression)
 	]);
-	return uploadedResult(opts.fileSize, 0);
+	return uploadedResult(opts.fileSize, opts.fresh ? 0 : 1);
 }
 
 /**
@@ -711,30 +744,54 @@ async function splitStream(
 	size: number
 ): Promise<{ head: Uint8Array; rest: ReadableStream<Uint8Array> } | null> {
 	const reader = body.getReader();
-	const deadline = bodyDeadline();
+	const watchdog = bodyWatchdog(reader, bodyDeadline());
 	const head = new Uint8Array(size);
 	let got = 0;
 	let leftover: Uint8Array | null = null;
-	while (got < size) {
-		const { done, value } = await readWithTimeout(reader, deadline);
-		if (done) return null;
-		if (!value || value.length === 0) continue;
-		const take = Math.min(size - got, value.length);
-		head.set(value.subarray(0, take), got);
-		got += take;
-		if (take < value.length) leftover = value.subarray(take);
+	try {
+		while (got < size) {
+			const { done, value } = await watchdog.read(() => reader.read());
+			if (done) {
+				watchdog.close();
+				reader.releaseLock();
+				return null;
+			}
+			if (!value || value.length === 0) continue;
+			const take = Math.min(size - got, value.length);
+			head.set(value.subarray(0, take), got);
+			got += take;
+			if (take < value.length) leftover = value.subarray(take);
+		}
+	} catch (e) {
+		watchdog.close();
+		reader.releaseLock();
+		throw e;
 	}
 	const rest = new ReadableStream<Uint8Array>({
 		start(controller) {
 			if (leftover) controller.enqueue(leftover);
 		},
 		async pull(controller) {
-			const { done, value } = await readWithTimeout(reader, deadline);
-			if (done) controller.close();
-			else controller.enqueue(value);
+			try {
+				const { done, value } = await watchdog.read(() => reader.read());
+				if (done) {
+					watchdog.close();
+					reader.releaseLock();
+					controller.close();
+				} else {
+					controller.enqueue(value);
+				}
+			} catch (e) {
+				watchdog.close();
+				reader.releaseLock();
+				throw e;
+			}
 		},
 		cancel(reason) {
-			return reader.cancel(reason);
+			watchdog.close();
+			const cancelling = reader.cancel(reason);
+			reader.releaseLock();
+			return cancelling;
 		}
 	});
 	return { head, rest };
@@ -857,16 +914,18 @@ export async function handleBufferedUpload(
 	cacheId: number,
 	kind: CompressionKind,
 	body: Uint8Array,
-	defer?: Defer
+	defer?: Defer,
+	precompressed?: { data: Uint8Array; fileHash?: string }
 ): Promise<Response> {
+	const narHash = toHex(await crypto.subtle.digest('SHA-256', body as BufferSource));
+	if (narHash !== stripSha256(info.nar_hash)) {
+		return errorResponse(
+			400,
+			`NAR hash mismatch: expected ${stripSha256(info.nar_hash)}, got ${narHash}`
+		);
+	}
+
 	if (body.length >= NAR_CHUNK_THRESHOLD) {
-		const narHash = toHex(await crypto.subtle.digest('SHA-256', body as BufferSource));
-		if (narHash !== stripSha256(info.nar_hash)) {
-			return errorResponse(
-				400,
-				`NAR hash mismatch: expected ${stripSha256(info.nar_hash)}, got ${narHash}`
-			);
-		}
 		// Buffered bodies are ≤15 MB (at most a handful of chunks; pull-through
 		// routes anything larger through handleStreamingUpload), so all of them
 		// process concurrently: dedup checks and R2 puts overlap while the
@@ -885,14 +944,14 @@ export async function handleBufferedUpload(
 		return finalizeChunkedNar(env, info, cacheId, kind, records, body.length, defer);
 	}
 
-	const result = await withWasmSlot(() => compressBuffer(body, kind));
-
-	if (result.narHash !== stripSha256(info.nar_hash)) {
-		return errorResponse(
-			400,
-			`NAR hash mismatch: expected ${stripSha256(info.nar_hash)}, got ${result.narHash}`
-		);
-	}
+	const data =
+		precompressed?.data ??
+		(kind === 'none' ? body : await withWasmSlot(() => compressRawBytes(body, kind)));
+	const fileHash =
+		precompressed?.fileHash ??
+		(kind === 'none'
+			? narHash
+			: toHex(await crypto.subtle.digest('SHA-256', data as BufferSource)));
 
 	const storageKey = versionedKey('nar', stripSha256(info.nar_hash), kind);
 	const stored = await storeChunk(
@@ -900,27 +959,30 @@ export async function handleBufferedUpload(
 		{
 			state: 'P',
 			chunk_hash: info.nar_hash,
-			chunk_size: result.narSize,
-			file_hash: result.fileHash,
-			file_size: result.fileSize,
+			chunk_size: body.length,
+			file_hash: fileHash,
+			file_size: data.length,
 			compression: kind,
 			remote_file: remoteFileJson(storageKey),
 			remote_file_id: storageKey
 		},
-		result.data
+		data
 	);
-	recordStoreWrite(env, { deduplicated: false, fileBytes: result.fileSize ?? 0 });
+	const fresh = stored.state !== 'V';
+	recordStoreWrite(env, { deduplicated: !fresh, fileBytes: stored.file_size ?? data.length });
 
 	return publishThenRelease(
 		defer,
 		() =>
 			createUploadRows(env, info, cacheId, {
-				narSize: result.narSize,
+				narSize: body.length,
 				compression: kind,
-				fileSize: stored.file_size ?? result.fileSize,
-				chunkId: stored.id
+				fileSize: stored.file_size ?? data.length,
+				chunkId: stored.id,
+				fresh
 			}),
-		settleHolds(env, [{ id: stored.id, publish: true }])
+		settleHolds(env, [{ id: stored.id, publish: false }]),
+		settleHolds(env, [{ id: stored.id, publish: fresh }])
 	);
 }
 
@@ -944,19 +1006,27 @@ export async function handleStreamingUpload(
 	narHasher.digest.catch(() => {});
 	const narWriter = narHasher.getWriter();
 	const chunker = new FastCdcChunker();
-	// Chunks process concurrently with reading the body, bounded so at most
-	// STREAM_CONCURRENT_CHUNKS raw chunks (≤16 MiB each) plus their compressed
-	// outputs are held at once. Admission awaits the oldest pending chunk
-	// FIFO-style; rejections are surfaced by the allSettled collection below
-	// (the extra catch just marks them handled in the meantime).
+	// Chunks process concurrently with reading the body, bounded so peak
+	// isolate memory stays within uploadMemory: 1 chunk always rides this
+	// upload's own 32 MiB slot, and a 2nd concurrent chunk only overlaps when
+	// spare isolate budget fits it (so two simultaneous streaming uploads stay
+	// well under Cloudflare's 128 MiB isolate limit).
 	const pending: Promise<NarChunkRecord>[] = [];
 	let admitted = 0;
 	const admit = async (raw: Uint8Array) => {
 		if (pending.length >= MAX_NAR_CHUNKS) throw new Error('NAR exceeds chunk limit');
+		const extraWeight = raw.byteLength;
+		let extraHeld = false;
 		if (pending.length - admitted >= STREAM_CONCURRENT_CHUNKS) {
 			await pending[admitted++];
 		}
-		const task = processNarChunk(env, kind, raw);
+		if (pending.length - admitted >= 1) {
+			extraHeld = uploadMemory.tryAcquire(extraWeight);
+			if (!extraHeld) await pending[admitted++];
+		}
+		const task = processNarChunk(env, kind, raw).finally(() => {
+			if (extraHeld) uploadMemory.release(extraWeight);
+		});
 		task.catch(() => {});
 		pending.push(task);
 	};
@@ -984,10 +1054,10 @@ export async function handleStreamingUpload(
 	};
 
 	const reader = body.getReader();
-	const deadline = bodyDeadline();
+	const watchdog = bodyWatchdog(reader, bodyDeadline());
 	try {
 		for (;;) {
-			const { done, value } = await readWithTimeout(reader, deadline);
+			const { done, value } = await watchdog.read(() => reader.read());
 			if (done) break;
 			if (!value || value.length === 0) continue;
 			narSize += value.length;
@@ -1024,6 +1094,7 @@ export async function handleStreamingUpload(
 		await releaseAll();
 		throw e;
 	} finally {
+		watchdog.close();
 		reader.releaseLock();
 		narWriter.releaseLock();
 	}
@@ -1159,17 +1230,17 @@ async function verifyChunk(
 	await initZstd();
 	return withWasmSlot(() =>
 		withSpan(ctx, 'upload chunk verify', async () => {
-			let raw: Uint8Array;
 			try {
-				raw = zstdDecompress(compressed, CDC_MAX_CHUNK);
+				return await zstdDecompressWith(compressed, CDC_MAX_CHUNK, async (raw) => {
+					const actual = toHex(await crypto.subtle.digest('SHA-256', raw as BufferSource));
+					if (actual !== hash) {
+						return errorResponse(400, `Chunk hash mismatch: expected ${hash}, got ${actual}`);
+					}
+					return { compressed, rawLength: raw.length };
+				});
 			} catch (e) {
 				return errorResponse(400, `Invalid zstd chunk: ${e}`);
 			}
-			const actual = toHex(await crypto.subtle.digest('SHA-256', raw as BufferSource));
-			if (actual !== hash) {
-				return errorResponse(400, `Chunk hash mismatch: expected ${hash}, got ${actual}`);
-			}
-			return { compressed, rawLength: raw.length };
 		})
 	);
 }
@@ -1209,7 +1280,10 @@ export async function handleCdcChunkPut(
 	);
 	const existing = await lookup;
 	const { compressed, rawLength } = verified;
-	const proof = await issueChunkProof(env, cache, hash, rawLength);
+	const [proof, compressedDigest] = await Promise.all([
+		issueChunkProof(env, cache, hash, rawLength),
+		existing ? null : crypto.subtle.digest('SHA-256', compressed as BufferSource)
+	]);
 
 	// Possession is verified before storage dedup; a hash is not a capability.
 	// A valid row whose object is gone, or which completion marked damaged
@@ -1235,13 +1309,16 @@ export async function handleCdcChunkPut(
 	}
 
 	const key = versionedKey('chunk', hash, 'zstd');
+	const fileHash = toHex(
+		compressedDigest ?? (await crypto.subtle.digest('SHA-256', compressed as BufferSource))
+	);
 	const stored = await storeChunk(
 		env,
 		{
 			state: 'P',
 			chunk_hash: `sha256:${hash}`,
 			chunk_size: rawLength,
-			file_hash: toHex(await crypto.subtle.digest('SHA-256', compressed as BufferSource)),
+			file_hash: fileHash,
 			file_size: compressed.length,
 			compression: 'zstd',
 			remote_file: remoteFileJson(key),
@@ -1312,6 +1389,29 @@ async function repairChunk(
 	return json({ ok: true, deduplicated: false, repaired: true, proof });
 }
 
+async function raceR2Get(
+	fetchObj: () => Promise<R2ObjectBody | null>,
+	signal: AbortSignal,
+	ctx: ExecutionContext | undefined
+): Promise<R2ObjectBody | null> {
+	const pending = fetchObj();
+	let stopWaiting!: () => void;
+	const stopped = new Promise<undefined>((resolve) => {
+		stopWaiting = () => resolve(undefined);
+		signal.addEventListener('abort', stopWaiting, { once: true });
+		if (signal.aborted) stopWaiting();
+	});
+	const result = await Promise.race([pending, stopped]).finally(() =>
+		signal.removeEventListener('abort', stopWaiting)
+	);
+	if (result === undefined) {
+		const cleanup = pending.then((late) => late?.body.cancel()).catch(() => {});
+		deferTo(ctx)?.(cleanup);
+		throw signal.reason;
+	}
+	return result;
+}
+
 async function readCompletionChunk(
 	object: R2ObjectBody,
 	refetch: () => Promise<R2ObjectBody | null>,
@@ -1342,8 +1442,9 @@ async function readCompletionChunk(
 				),
 			readSignal
 		);
+	const firstSignal = AbortSignal.any([signal, AbortSignal.timeout(COMPLETION_READ_RETRY_MS)]);
 	try {
-		return await read(object, signal);
+		return await read(object, firstSignal);
 	} catch {
 		signal.throwIfAborted();
 		void object.body.cancel().catch(() => {});
@@ -1353,21 +1454,7 @@ async function readCompletionChunk(
 	// replay all of completion. Bound both the fetch and the second body read.
 	countRetry();
 	const retrySignal = AbortSignal.any([signal, AbortSignal.timeout(COMPLETION_READ_RETRY_MS)]);
-	const pending = refetch();
-	let stopWaiting!: () => void;
-	const stopped = new Promise<undefined>((resolve) => {
-		stopWaiting = () => resolve(undefined);
-		retrySignal.addEventListener('abort', stopWaiting, { once: true });
-		if (retrySignal.aborted) stopWaiting();
-	});
-	const retry = await Promise.race([pending, stopped]).finally(() =>
-		retrySignal.removeEventListener('abort', stopWaiting)
-	);
-	if (retry === undefined) {
-		const cleanup = pending.then((late) => late?.body.cancel()).catch(() => {});
-		deferTo(ctx)?.(cleanup);
-		throw retrySignal.reason;
-	}
+	const retry = await raceR2Get(refetch, retrySignal, ctx);
 	if (!retry) throw new Error('R2 chunk missing on retry');
 	try {
 		retrySignal.throwIfAborted();
@@ -1413,8 +1500,13 @@ export async function handleCdcComplete(
 		return uploadedResult(null, 1);
 	}
 
+	const uniqueProofs = new Map<string, CdcManifest['chunks'][number]>();
+	for (const c of body.chunks) {
+		const k = `${c.hash}:${c.size}:${c.proof ?? ''}`;
+		if (!uniqueProofs.has(k)) uniqueProofs.set(k, c);
+	}
 	const proven = await measure('cdcProof', () =>
-		Promise.all(body.chunks.map((c) => verifyChunkProof(env, cache, c)))
+		Promise.all([...uniqueProofs.values()].map((c) => verifyChunkProof(env, cache, c)))
 	);
 	if (proven.includes(false)) {
 		return errorResponse(
@@ -1497,6 +1589,10 @@ export async function handleCdcComplete(
 	let verified = false;
 	let compressedBytes = 0;
 	let prefetchedChunks = 0;
+	// Cap speculative read-ahead held by this completion to one slot (32 MiB)
+	// so out-of-order R2 headers on later chunks can never exhaust the 64 MiB
+	// budget and self-deadlock an earlier unreserved chunk.
+	let localPrefetchBytes = 0;
 	let consuming = false;
 	const readAhead = new AbortController();
 	const signal = requestSignal
@@ -1506,7 +1602,7 @@ export async function handleCdcComplete(
 	try {
 		const loads = prefetchInOrder(
 			body.chunks,
-			1,
+			4,
 			async (chunk) => {
 				const details: UploadChunk = {
 					narHash: info.nar_hash,
@@ -1526,19 +1622,50 @@ export async function handleCdcComplete(
 						: Promise.resolve(null);
 				try {
 					signal.throwIfAborted();
-					const object = await get();
-					// The R2 size caps body reads. The validated chunk size caps
-					// decompression. Allow for readAll copying a short buffer and
-					// for stream slack in addition to the live JS buffers.
+					const getSignal = AbortSignal.any([
+						signal,
+						AbortSignal.timeout(COMPLETION_READ_RETRY_MS)
+					]);
+					const object = await raceR2Get(get, getSignal, ctx);
+					// Each buffered completion chunk retains only its compressed
+					// bytes plus stream slack in JS; decompression uses a zero-copy
+					// view into the WASM heap gated by the single WASM slot.
 					const fileBytes = Math.min(object?.size ?? 0, CDC_MAX_COMPRESSED_CHUNK);
-					const weight = fileBytes + Math.max(fileBytes, chunk.size) + UPLOAD_STREAM_SLACK_BYTES;
-					// Read ahead only while the consumer already owns its reservation.
+					const weight = fileBytes + UPLOAD_STREAM_SLACK_BYTES;
+					// Read ahead only while the consumer already owns its reservation
+					// and this completion's prefetch stays within UPLOAD_SLOT_BYTES.
 					// Speculation never queues for memory: two completions holding
 					// reservations must not wait on each other's next chunk.
 					let release: UploadAdmission | undefined;
 					let compressed: Uint8Array | null | undefined;
-					if (object && consuming && !signal.aborted && uploadMemory.tryAcquire(weight)) {
-						release = uploadReservation(weight, true);
+					if (
+						object &&
+						consuming &&
+						!signal.aborted &&
+						localPrefetchBytes + weight <= UPLOAD_SLOT_BYTES &&
+						uploadMemory.tryAcquire(weight)
+					) {
+						localPrefetchBytes += weight;
+						const base = uploadReservation(weight, true);
+						let counted = true;
+						const dropLocal = () => {
+							if (!counted) return;
+							counted = false;
+							localPrefetchBytes -= weight;
+						};
+						release = Object.assign(
+							() => {
+								dropLocal();
+								base();
+							},
+							{
+								shrink: base.shrink,
+								consume: () => {
+									dropLocal();
+									base.consume();
+								}
+							}
+						);
 						try {
 							compressed = await readCompletionChunk(
 								object,
@@ -1600,22 +1727,19 @@ export async function handleCdcComplete(
 				ok = await withWasmSlot(() =>
 					withSpan(ctx, 'complete chunk verify', () =>
 						measure('cdcVerify', async () => {
-							let raw: Uint8Array | null = null;
-							if (compressed) {
-								try {
-									raw = zstdDecompress(compressed, chunk.size);
-								} catch {
-									raw = null;
-								}
-							}
-							if (
-								!raw ||
-								raw.length !== chunk.size ||
-								toHex(await crypto.subtle.digest('SHA-256', raw as BufferSource)) !== chunk.hash
-							)
+							if (!compressed) return false;
+							try {
+								return await zstdDecompressWith(compressed, chunk.size, async (raw) => {
+									if (raw.length !== chunk.size) return false;
+									const [chunkDigest] = await Promise.all([
+										crypto.subtle.digest('SHA-256', raw as BufferSource),
+										writer.write(raw as BufferSource)
+									]);
+									return toHex(chunkDigest) === chunk.hash;
+								});
+							} catch {
 								return false;
-							await writer.write(raw as BufferSource);
-							return true;
+							}
 						})
 					)
 				);

@@ -140,14 +140,16 @@ export class Semaphore {
  * take budget, and nobody jumps a non-empty queue, so a full-slot upload
  * cannot be starved by a stream of light ones that each fit the remainder.
  */
+const STALE_WAITER_MS = 2_000;
+
 export class MemoryBudget {
 	private freeBytes: number;
 	private active = 0;
 	// Waiting callers, oldest first. A waiter removes itself when it gives up,
 	// but a request canceled on client disconnect never resumes to do so —
-	// its finally does not run — so callers also drop an expired head, and a
-	// dead waiter blocks the queue for at most its own timeout.
-	private readonly queue: { deadline: number }[] = [];
+	// its finally does not run — so callers refresh a heartbeat on every poll
+	// and drop an expired or silent head well before a 30 s streamed deadline.
+	private readonly queue: { deadline: number; lastSeen: number; weight: number }[] = [];
 	constructor(
 		private readonly totalBytes: number,
 		private readonly maxActive: number
@@ -162,7 +164,9 @@ export class MemoryBudget {
 			usedBytes: this.totalBytes - this.freeBytes,
 			active: this.active,
 			maxActive: this.maxActive,
-			queued: this.queue.filter((waiter) => waiter.deadline > now).length
+			queued: this.queue.filter(
+				(waiter) => waiter.deadline > now && now - waiter.lastSeen < STALE_WAITER_MS
+			).length
 		};
 	}
 	private fits(weight: number): boolean {
@@ -174,7 +178,29 @@ export class MemoryBudget {
 	}
 	private dropExpiredHead(): void {
 		const now = Date.now();
-		while (this.queue.length > 0 && this.queue[0].deadline <= now) this.queue.shift();
+		while (
+			this.queue.length > 0 &&
+			(this.queue[0].deadline <= now || now - this.queue[0].lastSeen >= STALE_WAITER_MS)
+		) {
+			this.queue.shift();
+		}
+	}
+	/** A waiter may take budget without waiting on earlier waiters' timers when
+	 * every waiter ahead of it still fits in the remaining bytes and slots. */
+	private canAdmit(waiter: { weight: number }): boolean {
+		let bytesAhead = 0;
+		let countAhead = 0;
+		for (const ahead of this.queue) {
+			if (ahead === waiter) {
+				return (
+					this.active + countAhead + 1 <= this.maxActive &&
+					bytesAhead + waiter.weight <= this.freeBytes
+				);
+			}
+			bytesAhead += ahead.weight;
+			countAhead++;
+		}
+		return false;
 	}
 	/** Take budget now or not at all; never ahead of a waiter. */
 	tryAcquire(weight: number): boolean {
@@ -191,15 +217,21 @@ export class MemoryBudget {
 	async acquireBounded(weight: number, maxWaiters: number, timeoutMs: number): Promise<boolean> {
 		if (this.tryAcquire(weight)) return true;
 		if (this.queue.length >= maxWaiters) return false;
-		const deadline = Date.now() + timeoutMs;
-		const waiter = { deadline };
+		const now = Date.now();
+		const deadline = now + timeoutMs;
+		const waiter = { deadline, lastSeen: now, weight };
 		this.queue.push(waiter);
 		let interval = 5;
 		try {
 			while (Date.now() < deadline) {
-				await sleep(Math.min(interval + Math.random() * interval, deadline - Date.now()));
+				const maxInterval = this.queue[0] === waiter ? 15 : 40;
+				const step = Math.min(interval, maxInterval);
+				await sleep(Math.min(step + Math.random() * step, deadline - Date.now()));
+				const wokenAt = Date.now();
+				if (wokenAt >= deadline) return false;
+				waiter.lastSeen = wokenAt;
 				this.dropExpiredHead();
-				if (this.queue[0] === waiter && this.fits(weight)) {
+				if (this.canAdmit(waiter)) {
 					this.take(weight);
 					return true;
 				}

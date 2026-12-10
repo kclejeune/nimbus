@@ -4,23 +4,20 @@
 // uploads to a cache configured with either fall back to zstd — the actual
 // codec is recorded per-NAR, so narinfo output stays correct.
 
+import { bytesToHex } from '../../attic/nix-base32';
 import { Semaphore } from '../platform';
 import { measure } from '../latency';
 import { initZstd, zstdCompress } from './zstd';
 
-export { initZstd, zstdDecompress } from './zstd';
+export { initZstd, zstdDecompress, zstdDecompressWith } from './zstd';
 
 /**
- * Shared per-isolate budget for WASM zstd work. Each compress/decompress
- * holds tens of MB across the JS and WASM heaps (a 16 MiB chunk verify is
- * ~50 MB), the Emscripten heap never shrinks, and concurrent requests
- * multiplexed over one HTTP/2 connection land on the same isolate —
- * ungated, a large push exceeds the 128 MiB isolate limit and dies as a
- * Cloudflare 1101/1102. The outer uploadMemory slot covers the entire
- * pipeline, including body buffering and the compressed output's R2 PUT.
- * These inner slots only bound compression tasks within that admitted work.
+ * Shared per-isolate budget for WASM zstd work. Single-slot: WASM execution is
+ * single-threaded, a single slot halves peak Emscripten heap growth, and it
+ * prevents concurrent WASM allocations from detaching zero-copy HEAPU8 views
+ * held across async WebCrypto digests in zstdDecompressWith.
  */
-export const wasmMemorySlots = new Semaphore(2);
+export const wasmMemorySlots = new Semaphore(1);
 
 /** Run fn under a wasmMemorySlots slot, measuring contention separately from
  * the work holding it. */
@@ -192,7 +189,32 @@ export interface BufferedCompressionResult {
 }
 
 function toHex(buf: ArrayBuffer): string {
-	return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+	return bytesToHex(new Uint8Array(buf));
+}
+
+/** Compress `input` without computing hashes; callers handle hashing outside
+ * the WASM slot so async SHA-256 work does not hold the single WASM lock. */
+export async function compressRawBytes(
+	input: Uint8Array,
+	kind: CompressionKind
+): Promise<Uint8Array> {
+	if (kind === 'none') return input;
+	if (kind === 'zstd') {
+		// The whole input is in hand: one frame, so matches span the full
+		// buffer instead of stopping at the streaming path's block boundaries.
+		await initZstd();
+		return zstdCompress(input);
+	}
+	const compressor = await makeCompressor(kind);
+	const parts = [...(await compressor.transform(input)), ...(await compressor.finish())];
+	const total = parts.reduce((n, p) => n + p.length, 0);
+	const data = new Uint8Array(total);
+	let offset = 0;
+	for (const part of parts) {
+		data.set(part, offset);
+		offset += part.length;
+	}
+	return data;
 }
 
 /** One-shot compression with dual hashing, for buffered (≤16MB) inputs.
@@ -205,27 +227,7 @@ export async function compressBuffer(
 ): Promise<BufferedCompressionResult> {
 	const narHash =
 		verifiedNarHash ?? toHex(await crypto.subtle.digest('SHA-256', input as BufferSource));
-
-	let data: Uint8Array;
-	if (kind === 'none') {
-		data = input;
-	} else if (kind === 'zstd') {
-		// The whole input is in hand: one frame, so matches span the full
-		// buffer instead of stopping at the streaming path's block boundaries.
-		await initZstd();
-		data = zstdCompress(input);
-	} else {
-		const compressor = await makeCompressor(kind);
-		const parts = [...(await compressor.transform(input)), ...(await compressor.finish())];
-		const total = parts.reduce((n, p) => n + p.length, 0);
-		data = new Uint8Array(total);
-		let offset = 0;
-		for (const part of parts) {
-			data.set(part, offset);
-			offset += part.length;
-		}
-	}
-
+	const data = await compressRawBytes(input, kind);
 	const fileHash =
 		kind === 'none' ? narHash : toHex(await crypto.subtle.digest('SHA-256', data as BufferSource));
 	return { data, narHash, narSize: input.length, fileHash, fileSize: data.length, kind };

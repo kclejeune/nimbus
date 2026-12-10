@@ -24,7 +24,7 @@ function deferred<T>() {
 const hashOf = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const chunkRequest = (body: BodyInit) =>
 	new Request('https://cache.test/chunk', { method: 'PUT', body, duplex: 'half' } as RequestInit);
-const fixtureChunkWeight = 1024 * 1024 + 6;
+const fixtureChunkWeight = 1024 * 1024 + 3;
 let fixture: ReturnType<typeof testDatabase>;
 let storage: ReturnType<typeof memoryBucket>;
 let env: App.Platform['env'];

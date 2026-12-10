@@ -20,12 +20,9 @@ const MAX_CHUNK = 16 * 1024 * 1024;
 // one after, pulling the size distribution toward AVG_CHUNK.
 const MASK_S = (1 << (AVG_CHUNK_BITS + 1)) - 1;
 const MASK_L = (1 << (AVG_CHUNK_BITS - 1)) - 1;
-
-function isChunkBoundary(size: number, hash: number): boolean {
-	return (
-		size >= MIN_CHUNK && ((hash & (size < AVG_CHUNK ? MASK_S : MASK_L)) === 0 || size >= MAX_CHUNK)
-	);
-}
+// The rolling gear hash keeps 31 bits (shifted left 1 bit per byte), so bytes
+// at index < MIN_CHUNK - 31 shift completely out before size reaches MIN_CHUNK.
+const WARMUP_START = MIN_CHUNK - 31;
 
 // Deterministic 31-bit gear table (splitmix32). The values are arbitrary but
 // must never change: chunk boundaries — and therefore dedup — depend on them.
@@ -79,14 +76,46 @@ export class FastCdcChunker {
 	}
 
 	private scan(out: Uint8Array[]): void {
+		const buf = this.buf;
+		const gear = GEAR;
 		let i = this.scanned;
 		let hash = this.hash;
 		while (i < this.len) {
-			hash = ((hash << 1) + GEAR[this.buf[i]]) & 0x7fffffff;
-			i++;
-			if (isChunkBoundary(i, hash)) {
-				out.push(this.buf.slice(0, i));
-				this.buf.copyWithin(0, i, this.len);
+			if (i < WARMUP_START) {
+				i = Math.min(this.len, WARMUP_START);
+				hash = 0;
+				if (i >= this.len) break;
+			}
+			const warmEnd = Math.min(this.len, MIN_CHUNK - 1);
+			while (i < warmEnd) {
+				hash = ((hash << 1) + gear[buf[i++]]) & 0x7fffffff;
+			}
+			const smallEnd = Math.min(this.len, AVG_CHUNK - 1);
+			let cut = false;
+			while (i < smallEnd) {
+				hash = ((hash << 1) + gear[buf[i++]]) & 0x7fffffff;
+				if ((hash & MASK_S) === 0) {
+					cut = true;
+					break;
+				}
+			}
+			if (!cut) {
+				const largeEnd = Math.min(this.len, MAX_CHUNK - 1);
+				while (i < largeEnd) {
+					hash = ((hash << 1) + gear[buf[i++]]) & 0x7fffffff;
+					if ((hash & MASK_L) === 0) {
+						cut = true;
+						break;
+					}
+				}
+			}
+			if (!cut && i === MAX_CHUNK - 1 && i < this.len) {
+				i = MAX_CHUNK;
+				cut = true;
+			}
+			if (cut) {
+				out.push(buf.slice(0, i));
+				buf.copyWithin(0, i, this.len);
 				this.len -= i;
 				i = 0;
 				hash = 0;
@@ -101,16 +130,42 @@ export class FastCdcChunker {
  * backing buffer, which callers keep immutable while using them. */
 export function chunkBuffer(data: Uint8Array): Uint8Array[] {
 	const chunks: Uint8Array[] = [];
+	const gear = GEAR;
+	const n = data.length;
 	let start = 0;
-	let hash = 0;
-	for (let end = 1; end <= data.length; end++) {
-		hash = ((hash << 1) + GEAR[data[end - 1]]) & 0x7fffffff;
-		if (isChunkBoundary(end - start, hash)) {
-			chunks.push(data.subarray(start, end));
-			start = end;
-			hash = 0;
+	while (n - start >= MIN_CHUNK) {
+		let hash = 0;
+		let i = start + WARMUP_START;
+		const warmEnd = start + MIN_CHUNK - 1;
+		while (i < warmEnd) {
+			hash = ((hash << 1) + gear[data[i++]]) & 0x7fffffff;
 		}
+		const smallEnd = Math.min(n, start + AVG_CHUNK - 1);
+		let cut = -1;
+		while (i < smallEnd) {
+			hash = ((hash << 1) + gear[data[i++]]) & 0x7fffffff;
+			if ((hash & MASK_S) === 0) {
+				cut = i;
+				break;
+			}
+		}
+		if (cut === -1) {
+			const largeEnd = Math.min(n, start + MAX_CHUNK - 1);
+			while (i < largeEnd) {
+				hash = ((hash << 1) + gear[data[i++]]) & 0x7fffffff;
+				if ((hash & MASK_L) === 0) {
+					cut = i;
+					break;
+				}
+			}
+		}
+		if (cut === -1) {
+			if (start + MAX_CHUNK <= n) cut = start + MAX_CHUNK;
+			else break;
+		}
+		chunks.push(data.subarray(start, cut));
+		start = cut;
 	}
-	if (start < data.length) chunks.push(data.subarray(start));
+	if (start < n) chunks.push(data.subarray(start));
 	return chunks;
 }

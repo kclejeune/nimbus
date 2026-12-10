@@ -181,6 +181,12 @@ export async function fakeCompression() {
 		withWasmSlot: <T>(fn: () => Promise<T> | T) => withSlot(wasmMemorySlots, fn),
 		initZstd: async () => {},
 		zstdDecompress: (data: Uint8Array) => data,
+		zstdDecompressWith: async <T>(
+			data: Uint8Array,
+			_maxSize: number,
+			fn: (raw: Uint8Array) => Promise<T> | T
+		) => fn(data),
+		compressRawBytes: async (data: Uint8Array) => data,
 		extensionFor: () => '.zst',
 		uploadCompressionFor: () => 'zstd',
 		compressBuffer: async (data: Uint8Array) => ({

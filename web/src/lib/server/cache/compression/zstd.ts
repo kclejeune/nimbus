@@ -5,7 +5,10 @@
 import './zstd-setup';
 import { Module, waitInitialized } from './zstd-lib/module.js';
 import { compress as zstdCompressRaw } from './zstd-lib/simple/compress.js';
-import { decompress as zstdDecompressRaw } from './zstd-lib/simple/decompress.js';
+import {
+	decompress as zstdDecompressRaw,
+	decompressWith as zstdDecompressWithRaw
+} from './zstd-lib/simple/decompress.js';
 
 let initialized: Promise<void> | null = null;
 
@@ -37,4 +40,14 @@ export function zstdCompress(data: Uint8Array, level = ZSTD_LEVEL): Uint8Array {
  */
 export function zstdDecompress(data: Uint8Array, maxSize: number): Uint8Array {
 	return zstdDecompressRaw(data, maxSize);
+}
+
+/** Zero-copy zstd decompression into the WASM heap for callers that only need
+ * to hash or stream the raw bytes while holding the single-slot WASM lock. */
+export function zstdDecompressWith<T>(
+	data: Uint8Array,
+	maxSize: number,
+	fn: (raw: Uint8Array) => Promise<T> | T
+): Promise<T> {
+	return zstdDecompressWithRaw(data, maxSize, fn);
 }
