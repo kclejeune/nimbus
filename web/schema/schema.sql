@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS nar (
     state TEXT NOT NULL DEFAULT 'P', -- V=Valid, P=PendingUpload, C=ConfirmedDeduplicated, D=Deleted
     nar_hash TEXT NOT NULL,
     nar_size INTEGER NOT NULL,
+    file_size INTEGER, -- denormalized SUM(chunk.file_size) across this NAR's chunkrefs
     compression TEXT NOT NULL DEFAULT 'none',
     num_chunks INTEGER NOT NULL DEFAULT 1,
     completeness_hint INTEGER NOT NULL DEFAULT 0,
@@ -248,7 +249,9 @@ CREATE TABLE IF NOT EXISTS chunkref (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chunkref_nar ON chunkref(nar_id, seq);
-CREATE INDEX IF NOT EXISTS idx_chunkref_chunk ON chunkref(chunk_id);
+-- Covering (chunk_id, nar_id) serves chunk-dedup counts, repairChunkFile, and
+-- orphan-chunk checks without touching the chunkref table.
+CREATE INDEX IF NOT EXISTS idx_chunkref_chunk ON chunkref(chunk_id, nar_id);
 
 -- OAuth device-authorization grants for headless CLI login
 CREATE TABLE IF NOT EXISTS device_auth (
@@ -288,3 +291,6 @@ CREATE TABLE IF NOT EXISTS path_purge (
     state TEXT NOT NULL DEFAULT 'pending',
     created_at TEXT NOT NULL
 );
+-- Cron probes pending replays (state='deleted') and prunes old receipts
+-- (state='done') without scanning large path_purge.objects JSON blobs.
+CREATE INDEX IF NOT EXISTS idx_path_purge_state ON path_purge(state, created_at);

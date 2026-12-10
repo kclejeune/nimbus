@@ -18,49 +18,64 @@ export const user = sqliteTable('user', {
 	/** Instance access gate: 'pending' until an admin or the OIDC activation
 	 *  group activates. Admins bypass (see guard.ts isActiveUser). */
 	status: text('status').notNull().default('pending'),
+	/** Set once on the user's first push so the overview onboarding check is an
+	 *  O(1) PK lookup instead of scanning unindexed object.created_by. */
+	hasPushed: integer('has_pushed', { mode: 'boolean' }).notNull().default(false),
 	createdAt: integer('createdAt', { mode: 'timestamp' }).notNull(),
 	updatedAt: integer('updatedAt', { mode: 'timestamp' }).notNull()
 });
 
-export const session = sqliteTable('session', {
-	id: text('id').primaryKey(),
-	expiresAt: integer('expiresAt', { mode: 'timestamp' }).notNull(),
-	token: text('token').notNull().unique(),
-	createdAt: integer('createdAt', { mode: 'timestamp' }).notNull(),
-	updatedAt: integer('updatedAt', { mode: 'timestamp' }).notNull(),
-	ipAddress: text('ipAddress'),
-	userAgent: text('userAgent'),
-	userId: text('userId')
-		.notNull()
-		.references(() => user.id, { onDelete: 'cascade' })
-});
+export const session = sqliteTable(
+	'session',
+	{
+		id: text('id').primaryKey(),
+		expiresAt: integer('expiresAt', { mode: 'timestamp' }).notNull(),
+		token: text('token').notNull().unique(),
+		createdAt: integer('createdAt', { mode: 'timestamp' }).notNull(),
+		updatedAt: integer('updatedAt', { mode: 'timestamp' }).notNull(),
+		ipAddress: text('ipAddress'),
+		userAgent: text('userAgent'),
+		userId: text('userId')
+			.notNull()
+			.references(() => user.id, { onDelete: 'cascade' })
+	},
+	(t) => [index('session_user_idx').on(t.userId)]
+);
 
-export const account = sqliteTable('account', {
-	id: text('id').primaryKey(),
-	accountId: text('accountId').notNull(),
-	providerId: text('providerId').notNull(),
-	userId: text('userId')
-		.notNull()
-		.references(() => user.id, { onDelete: 'cascade' }),
-	accessToken: text('accessToken'),
-	refreshToken: text('refreshToken'),
-	idToken: text('idToken'),
-	accessTokenExpiresAt: integer('accessTokenExpiresAt', { mode: 'timestamp' }),
-	refreshTokenExpiresAt: integer('refreshTokenExpiresAt', { mode: 'timestamp' }),
-	scope: text('scope'),
-	password: text('password'),
-	createdAt: integer('createdAt', { mode: 'timestamp' }).notNull(),
-	updatedAt: integer('updatedAt', { mode: 'timestamp' }).notNull()
-});
+export const account = sqliteTable(
+	'account',
+	{
+		id: text('id').primaryKey(),
+		accountId: text('accountId').notNull(),
+		providerId: text('providerId').notNull(),
+		userId: text('userId')
+			.notNull()
+			.references(() => user.id, { onDelete: 'cascade' }),
+		accessToken: text('accessToken'),
+		refreshToken: text('refreshToken'),
+		idToken: text('idToken'),
+		accessTokenExpiresAt: integer('accessTokenExpiresAt', { mode: 'timestamp' }),
+		refreshTokenExpiresAt: integer('refreshTokenExpiresAt', { mode: 'timestamp' }),
+		scope: text('scope'),
+		password: text('password'),
+		createdAt: integer('createdAt', { mode: 'timestamp' }).notNull(),
+		updatedAt: integer('updatedAt', { mode: 'timestamp' }).notNull()
+	},
+	(t) => [index('account_user_idx').on(t.userId)]
+);
 
-export const verification = sqliteTable('verification', {
-	id: text('id').primaryKey(),
-	identifier: text('identifier').notNull(),
-	value: text('value').notNull(),
-	expiresAt: integer('expiresAt', { mode: 'timestamp' }).notNull(),
-	createdAt: integer('createdAt', { mode: 'timestamp' }),
-	updatedAt: integer('updatedAt', { mode: 'timestamp' })
-});
+export const verification = sqliteTable(
+	'verification',
+	{
+		id: text('id').primaryKey(),
+		identifier: text('identifier').notNull(),
+		value: text('value').notNull(),
+		expiresAt: integer('expiresAt', { mode: 'timestamp' }).notNull(),
+		createdAt: integer('createdAt', { mode: 'timestamp' }),
+		updatedAt: integer('updatedAt', { mode: 'timestamp' })
+	},
+	(t) => [index('verification_identifier_idx').on(t.identifier)]
+);
 
 // --- admin-owned tables ------------------------------------------------------
 
@@ -91,8 +106,8 @@ export const apiToken = sqliteTable(
 		revokedAt: integer('revoked_at', { mode: 'timestamp' }),
 		createdAt: integer('created_at', { mode: 'timestamp' }).notNull()
 	},
-	// The tokens page lists by owner; without this it scanned the table.
-	(t) => [index('api_token_user_idx').on(t.userId)]
+	// The tokens page lists by owner; admin views order by created_at.
+	(t) => [index('api_token_user_idx').on(t.userId), index('api_token_created_idx').on(t.createdAt)]
 );
 
 /** Tombstones for token ids whose api_token row was deleted with its owner.
@@ -167,5 +182,8 @@ export const permissionGrant = sqliteTable(
 		createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
 		createdBy: text('created_by')
 	},
-	(t) => [index('permission_grant_subject_idx').on(t.subjectType, t.subjectId)]
+	(t) => [
+		index('permission_grant_subject_idx').on(t.subjectType, t.subjectId),
+		index('permission_grant_pattern_idx').on(t.pattern)
+	]
 );

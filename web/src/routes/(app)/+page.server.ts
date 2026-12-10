@@ -5,7 +5,6 @@ import { allLiveUpstreams } from '$lib/server/cache/missing-paths';
 import { getProxyKeypair } from '$lib/server/cache/proxy';
 import { extractPublicKey } from '$lib/server/attic/signing';
 import { readSession } from '$lib/server/cache/db';
-import { AsyncMemo } from '$lib/server/cache/async-memo';
 import { newestAcrossCaches, toCrossCachePath } from '$lib/server/store-paths';
 import { instanceStatsSnapshot } from '$lib/server/cache/stats';
 import { canOnCache } from '$lib/server/auth/permissions';
@@ -26,9 +25,6 @@ const DAY_S = 86400;
 /** GC runs nightly (03:00 UTC); a gap past this means a missed run. */
 const GC_OVERDUE_MS = 36 * 3600_000;
 const TOKEN_WARN_DAYS = 14;
-
-/** Whether each user has pushed anything (see the onboarding query below). */
-const hasPushed = new AsyncMemo<boolean>(60_000, 1_000);
 
 export const load: PageServerLoad = async ({ platform, locals, parent }) => {
 	const db = platform?.env.ATTIC_DB;
@@ -99,26 +95,15 @@ export const load: PageServerLoad = async ({ platform, locals, parent }) => {
 		budgeted.length
 			? uiRead(db, 'cache-sizes', () => cacheSizes(read), new Map<number, number>())
 			: { value: new Map<number, number>(), at: null, stale: false, unavailable: false },
-		// created_by (the pushing token's user id) is unindexed, so a viewer who
-		// never pushed scans every object in their writable caches. Skipped
-		// without a token (the push step can't be next) and memoized: a yes for
-		// a day (it doesn't go back), a no for a minute. An index would bill a
-		// row per pushed path to save this.
+		// O(1) PK lookup on user.has_pushed (stamped once on first push) instead
+		// of scanning unindexed object.created_by across every writable cache.
 		writable.length === 0 || tokens.length === 0
 			? false
-			: hasPushed.get(
-					user.id,
-					() =>
-						read
-							.prepare(
-								`SELECT EXISTS (SELECT 1 FROM object
-								 WHERE cache_id IN (SELECT value FROM json_each(?)) AND created_by = ?) AS pushed`
-							)
-							.bind(JSON.stringify(writable.map((c) => c.id)), user.id)
-							.first<{ pushed: number }>()
-							.then((r) => Boolean(r?.pushed)),
-					(pushed) => (pushed ? 86_400_000 : 60_000)
-				)
+			: read
+					.prepare('SELECT has_pushed FROM user WHERE id = ?1')
+					.bind(user.id)
+					.first<{ has_pushed: number }>()
+					.then((r) => Boolean(r?.has_pushed))
 	]);
 
 	const recent = recentSnapshot.value,

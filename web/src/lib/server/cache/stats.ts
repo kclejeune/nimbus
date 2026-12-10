@@ -1,4 +1,5 @@
 // Instance-wide storage stats shared by the Overview and Monitoring pages.
+import { NAR_FILE_SIZE_EXPR } from './db';
 
 type D1 = App.Platform['env']['ATTIC_DB'];
 
@@ -27,9 +28,7 @@ export async function instanceStats(db: D1): Promise<InstanceStats> {
 		db.prepare("SELECT COUNT(*) AS n FROM nar WHERE state = 'V'"),
 		db.prepare("SELECT COALESCE(SUM(file_size), 0) AS n FROM chunk WHERE state = 'V'"),
 		db.prepare(
-			'SELECT COALESCE(SUM(sz.bytes), 0) AS n FROM object o ' +
-				'JOIN (SELECT cr.nar_id, SUM(ch.file_size) AS bytes FROM chunkref cr ' +
-				'JOIN chunk ch ON ch.id = cr.chunk_id GROUP BY cr.nar_id) sz ON sz.nar_id = o.nar_id'
+			`SELECT COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0) AS n FROM object o JOIN nar n ON n.id = o.nar_id`
 		)
 	]);
 	return {

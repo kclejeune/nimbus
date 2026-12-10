@@ -652,9 +652,27 @@ export interface NewNar {
 	state: string;
 	nar_hash: string;
 	nar_size: number;
+	file_size?: number | null;
 	compression: string;
 	num_chunks: number;
 }
+
+/**
+ * Subquery computing a `nar` row's exact compressed byte total from its linked
+ * chunks (`NULL` if no chunks or any chunk's size is unknown/damaged).
+ */
+export const NAR_FILE_SIZE_SUBQUERY =
+	'(SELECT CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(ch.file_size) THEN SUM(ch.file_size) END ' +
+	'FROM chunkref cr JOIN chunk ch ON ch.id = cr.chunk_id WHERE cr.nar_id = nar.id)';
+
+/**
+ * Stored (compressed) bytes for a `nar` row aliased as `n`: reads the
+ * denormalized `n.file_size` column directly and only falls back to summing
+ * `chunkref -> chunk` for unbackfilled or damaged rows (`file_size IS NULL`).
+ * SQLite short-circuits COALESCE when the first argument is non-null.
+ */
+export const NAR_FILE_SIZE_EXPR =
+	'COALESCE(n.file_size, (SELECT SUM(ch.file_size) FROM chunkref cr JOIN chunk ch ON ch.id = cr.chunk_id WHERE cr.nar_id = n.id), 0)';
 
 /**
  * A NAR row addressed by a statement: its id, or — for the row inserted by
@@ -681,11 +699,19 @@ function narRefBind(ref: NarRef): number | string {
 export function insertNarStmt(db: D1Database, nar: NewNar): D1PreparedStatement {
 	return db
 		.prepare(
-			'INSERT INTO nar (state, nar_hash, nar_size, compression, num_chunks, ' +
-				'completeness_hint, holders_count, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6) ' +
+			'INSERT INTO nar (state, nar_hash, nar_size, file_size, compression, num_chunks, ' +
+				'completeness_hint, holders_count, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7) ' +
 				'RETURNING id'
 		)
-		.bind(nar.state, nar.nar_hash, nar.nar_size, nar.compression, nar.num_chunks, nowRfc3339());
+		.bind(
+			nar.state,
+			nar.nar_hash,
+			nar.nar_size,
+			nar.file_size ?? null,
+			nar.compression,
+			nar.num_chunks,
+			nowRfc3339()
+		);
 }
 
 /** The id an insertNarStmt returned within a batch. */
@@ -808,14 +834,23 @@ export async function markChunkDamaged(
 	id: number,
 	remoteFile: string
 ): Promise<boolean> {
-	const result = await dbRun(
+	const results = await dbBatch(db, [
 		db
 			.prepare(
 				'UPDATE chunk SET file_hash = NULL, file_size = NULL WHERE id = ?1 AND remote_file = ?2'
 			)
+			.bind(id, remoteFile),
+		// Clear denormalized totals on every NAR referencing this chunk so cache
+		// budgets and stats drop the damaged chunk's old bytes immediately.
+		db
+			.prepare(
+				'UPDATE nar SET file_size = NULL WHERE file_size IS NOT NULL ' +
+					'AND id IN (SELECT DISTINCT nar_id FROM chunkref WHERE chunk_id = ?1) ' +
+					'AND EXISTS (SELECT 1 FROM chunk WHERE id = ?1 AND remote_file = ?2 AND file_size IS NULL)'
+			)
 			.bind(id, remoteFile)
-	);
-	return (result.meta?.changes ?? 0) > 0;
+	]);
+	return (results[0].meta?.changes ?? 0) > 0;
 }
 
 /** The pointer and retirement job commit together. The journal also witnesses
@@ -841,6 +876,13 @@ export async function repairChunkFile(
 			),
 		db
 			.prepare(
+				`UPDATE nar SET file_size = ${NAR_FILE_SIZE_SUBQUERY} ` +
+					'WHERE id IN (SELECT DISTINCT nar_id FROM chunkref WHERE chunk_id = ?1) ' +
+					"AND EXISTS (SELECT 1 FROM chunk WHERE id = ?1 AND remote_file = ?2 AND state = 'V')"
+			)
+			.bind(id, file.remote_file),
+		db
+			.prepare(
 				"INSERT OR IGNORE INTO chunk_repair (new_key, chunk_id, old_key) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM chunk WHERE id = ?2 AND remote_file = ?4 AND state = 'V')"
 			)
 			.bind(
@@ -851,7 +893,7 @@ export async function repairChunkFile(
 			),
 		db.prepare('SELECT 1 FROM chunk_repair WHERE new_key = ?1').bind(file.remote_file_id)
 	]);
-	return results[2].results.length > 0;
+	return results[3].results.length > 0;
 }
 
 export interface ChunkRepair {
@@ -1171,11 +1213,25 @@ export async function objectPublished(
 	return attached !== null;
 }
 
+/** Recompute nar.file_size from the linked chunk rows inside the publication transaction. */
+export function syncNarFileSizeStmt(db: D1Database, nar: NarRef): D1PreparedStatement {
+	return db
+		.prepare(`UPDATE nar SET file_size = ${NAR_FILE_SIZE_SUBQUERY} WHERE id = ${narRefSql(nar, 1)}`)
+		.bind(narRefBind(nar));
+}
+
 export function updateNarStateStmt(
 	db: D1Database,
 	nar: NarRef,
 	state: string
 ): D1PreparedStatement {
+	if (state === 'V') {
+		return db
+			.prepare(
+				`UPDATE nar SET state = ?1, file_size = ${NAR_FILE_SIZE_SUBQUERY} WHERE id = ${narRefSql(nar, 2)}`
+			)
+			.bind(state, narRefBind(nar));
+	}
 	return db
 		.prepare(`UPDATE nar SET state = ?1 WHERE id = ${narRefSql(nar, 2)}`)
 		.bind(state, narRefBind(nar));

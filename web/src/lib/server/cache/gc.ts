@@ -13,6 +13,8 @@ import {
 	dbRun,
 	dbFirst,
 	isTransientD1Error,
+	NAR_FILE_SIZE_EXPR,
+	NAR_FILE_SIZE_SUBQUERY,
 	PARAM_BATCH,
 	pruneRevokedTokens,
 	readSession,
@@ -238,6 +240,7 @@ interface GcProgress {
 	rootAfter?: number;
 	orphanPrepared?: boolean;
 	chunkAfter?: number;
+	narSizeAfter?: number;
 	upstreamPrune?: UpstreamPruneProgress;
 	brokenCacheId?: number;
 	brokenWork?: BrokenGcProgress;
@@ -447,6 +450,7 @@ export async function continueScheduledGc(
 				job.cacheAfter = 0;
 				job.rootAfter = 0;
 				job.chunkAfter = 0;
+				job.narSizeAfter = 0;
 				job.orphanPrepared = false;
 			}
 			job.nextAt = Math.max(Date.now(), pacer.resumeAt);
@@ -626,6 +630,15 @@ function gcPhases(
 			await pruneRevokedTokens(db).catch((e) =>
 				console.warn('gc: revoked_token cleanup failed', e)
 			);
+			// Reconcile user.has_pushed for pre-migration pushers or any dropped
+			// background flag update; cache-only test DBs omit the user table.
+			await db
+				.prepare(
+					'UPDATE user SET has_pushed = 1 WHERE has_pushed = 0 ' +
+						'AND EXISTS (SELECT 1 FROM object WHERE created_by = user.id)'
+				)
+				.run()
+				.catch(() => {});
 		}),
 		[
 			'upstream-prune',
@@ -639,9 +652,16 @@ function gcPhases(
 				if (!dry) await refreshAllGcRootStats(db, progress.rootAfter ?? 0, rootDone);
 			}
 		],
-		write('ingest', () =>
-			refreshIngestRollup(db).catch((e) => console.warn('gc: ingest rollup failed', e))
-		),
+		[
+			'ingest',
+			async () => {
+				if (dry) return;
+				await backfillNarFileSizes(db, progress, checkpoint);
+				await gcWorkUnit(db, () =>
+					refreshIngestRollup(db).catch((e) => console.warn('gc: ingest rollup failed', e))
+				);
+			}
+		],
 		write('purges', async () => {
 			if (purgeTags) await purgeNarinfoTags(opts.ctx, purgeTags, stats);
 			stats.purge_receipts_pending = (await replayPathPurges(env, opts.ctx)).pending;
@@ -1049,28 +1069,25 @@ const OLDEST_TOP_LEVEL_SQL =
 
 /** Deduplicated NAR bytes attributed to a cache (distinct nars, summed). */
 const CACHE_SIZE_SQL =
-	'SELECT COALESCE(SUM(ch.file_size), 0) AS n ' +
+	`SELECT COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0) AS n ` +
 	'FROM (SELECT DISTINCT nar_id FROM object WHERE cache_id = ?1) o ' +
-	'JOIN chunkref cr ON cr.nar_id = o.nar_id ' +
-	'JOIN chunk ch ON ch.id = cr.chunk_id';
+	'JOIN nar n ON n.id = o.nar_id';
 
 const cacheSizesMemo = new AsyncMemo<Map<number, number>>(5 * 60_000, 1, 10_000);
 
 /**
  * Deduplicated NAR bytes per cache, CACHE_SIZE_SQL's accounting for every
  * cache at once: a NAR shared by several paths in one cache counts once;
- * caches sharing content each count it. The walk touches every object's
- * chunks (590 ms, 243k rows on prod), so /caches and the dashboard's budget
- * warnings share one result for five minutes.
+ * caches sharing content each count it. Reads denormalized nar.file_size
+ * directly, with a fallback subquery for any unbackfilled row.
  */
 export function cacheSizes(db: D1): Promise<Map<number, number>> {
 	return cacheSizesMemo.get('all', async () => {
 		const { results } = await db
 			.prepare(
-				`SELECT o.cache_id, SUM(ch.file_size) AS bytes
+				`SELECT o.cache_id, COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0) AS bytes
 				 FROM (SELECT DISTINCT cache_id, nar_id FROM object) o
-				 JOIN chunkref cr ON cr.nar_id = o.nar_id
-				 JOIN chunk ch ON ch.id = cr.chunk_id
+				 JOIN nar n ON n.id = o.nar_id
 				 GROUP BY o.cache_id`
 			)
 			.all<{ cache_id: number; bytes: number }>();
@@ -1412,21 +1429,16 @@ function sizeBudget(measure: () => Promise<number>, limit: number) {
 
 /** Deduplicated bytes of the NARs behind these (still present) objects. */
 async function narBytesOf(db: D1, objectIds: number[]): Promise<number> {
-	let total = 0;
-	for (let i = 0; i < objectIds.length; i += PARAM_BATCH) {
-		const batch = objectIds.slice(i, i + PARAM_BATCH);
-		const placeholders = batch.map((_, j) => `?${j + 1}`).join(', ');
-		const row = await db
-			.prepare(
-				'SELECT COALESCE(SUM(ch.file_size), 0) AS n ' +
-					`FROM (SELECT DISTINCT nar_id FROM object WHERE id IN (${placeholders})) o ` +
-					'JOIN chunkref cr ON cr.nar_id = o.nar_id JOIN chunk ch ON ch.id = cr.chunk_id'
-			)
-			.bind(...batch)
-			.first<{ n: number }>();
-		total += row?.n ?? 0;
-	}
-	return total;
+	if (objectIds.length === 0) return 0;
+	const row = await db
+		.prepare(
+			`SELECT COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0) AS n ` +
+				'FROM (SELECT DISTINCT nar_id FROM object WHERE id IN (SELECT value FROM json_each(?1))) o ' +
+				'JOIN nar n ON n.id = o.nar_id'
+		)
+		.bind(JSON.stringify(objectIds))
+		.first<{ n: number }>();
+	return row?.n ?? 0;
 }
 
 /** Clear incoming edges, delete metadata and journal invalidations atomically.
@@ -1579,9 +1591,8 @@ const CLOSURE_STATS_SQL =
 	closureStep('cl') +
 	') ' +
 	'SELECT (SELECT COUNT(*) FROM cl) AS objects, ' +
-	'COALESCE((SELECT SUM(ch.file_size) FROM chunk ch ' +
-	'JOIN chunkref cr ON cr.chunk_id = ch.id ' +
-	'WHERE cr.nar_id IN (SELECT DISTINCT o.nar_id FROM object o ' +
+	`COALESCE((SELECT SUM(${NAR_FILE_SIZE_EXPR}) FROM nar n ` +
+	'WHERE n.id IN (SELECT DISTINCT o.nar_id FROM object o ' +
 	'WHERE o.id IN (SELECT id FROM cl))), 0) AS bytes';
 
 /** Compute and persist one root's closure stats; returns them. */
@@ -1603,6 +1614,47 @@ async function refreshGcRootStats(
 		.bind(stats.objects, stats.bytes, new Date().toISOString(), cacheId, hash)
 		.run();
 	return stats;
+}
+
+const NAR_SIZE_BACKFILL_BATCH = 200;
+
+/**
+ * Incrementally backfill denormalized `nar.file_size` for pre-migration rows
+ * under GcPacer, avoiding an unbounded deploy-time migration lock. Once all
+ * legacy valid NARs are populated, this exits after one empty scan.
+ */
+async function backfillNarFileSizes(
+	db: D1,
+	progress: GcProgress,
+	checkpoint: () => Promise<void>
+): Promise<void> {
+	let after = progress.narSizeAfter ?? 0;
+	for (;;) {
+		const lastId = await gcWorkUnit(db, async () => {
+			const { results: ids } = await db
+				.prepare(
+					"SELECT id FROM nar WHERE id > ?1 AND state = 'V' AND file_size IS NULL ORDER BY id LIMIT ?2"
+				)
+				.bind(after, NAR_SIZE_BACKFILL_BATCH)
+				.all<{ id: number }>();
+			if (ids.length === 0) return null;
+			await db
+				.prepare(
+					`UPDATE nar SET file_size = ${NAR_FILE_SIZE_SUBQUERY} ` +
+						'WHERE id IN (SELECT value FROM json_each(?1)) AND file_size IS NULL'
+				)
+				.bind(JSON.stringify(ids.map((r) => r.id)))
+				.run();
+			return ids.length < NAR_SIZE_BACKFILL_BATCH ? -1 : ids[ids.length - 1].id;
+		});
+		if (lastId === null || lastId === -1) {
+			progress.narSizeAfter = 0;
+			return;
+		}
+		after = lastId;
+		progress.narSizeAfter = after;
+		await checkpoint();
+	}
 }
 
 /** Keyset cursor survives budget/deadline yields. Finish the read/update pair

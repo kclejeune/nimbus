@@ -628,7 +628,10 @@ async function publishNar(
 ): Promise<number> {
 	const object = newObjectFrom(info, cacheId, 0);
 	const byHashLinks = link({ pendingHash: info.nar_hash });
-	const singleBatch = 1 + byHashLinks.length + 1 <= db.STMT_BATCH;
+	// Compute nar.file_size inside the final publication transaction from the
+	// linked chunk rows so concurrent repairs or damaged chunks never leave a
+	// stale denormalized total.
+	const singleBatch = 1 + byHashLinks.length + 2 <= db.STMT_BATCH;
 	const byHash = singleBatch
 		? [
 				db.insertNarStmt(d1, {
@@ -639,6 +642,7 @@ async function publishNar(
 					num_chunks: numChunks
 				}),
 				...byHashLinks,
+				db.syncNarFileSizeStmt(d1, { pendingHash: info.nar_hash }),
 				db.insertObjectStmt(d1, object, { pendingHash: info.nar_hash })
 			]
 		: [
@@ -900,8 +904,34 @@ export async function handleUploadPath(
 		// transfers it (the possession proof), so it holds for both branches.
 		recordPush(env, info.cache, { deduplicated: !!existing, narBytes: narLength ?? 0 });
 		ctx?.waitUntil(invalidateAfterUpload(ctx, cache, info.store_path_hash, info.nar_hash));
+		scheduleMarkUserPushed(env.ATTIC_DB, ctx, info.created_by);
 	}
 	return response;
+}
+
+/** Isolate-level dedup so a multi-thousand-path push marks user.has_pushed at
+ *  most once per isolate instead of once per path. */
+const markedPushedUsers = new Set<string>();
+const MARKED_PUSHED_MAX = 2_000;
+
+function scheduleMarkUserPushed(
+	d1: D1Database,
+	ctx: ExecutionContext | undefined,
+	userId: string | null | undefined
+): void {
+	if (!userId || markedPushedUsers.has(userId)) return;
+	const work = d1
+		.prepare('UPDATE user SET has_pushed = 1 WHERE id = ?1 AND has_pushed = 0')
+		.bind(userId)
+		.run()
+		.then(() => {
+			if (markedPushedUsers.size >= MARKED_PUSHED_MAX) markedPushedUsers.clear();
+			markedPushedUsers.add(userId);
+		})
+		.catch(() => {
+			// Best-effort onboarding flag; cache-only test DBs omit the admin user table.
+		});
+	ctx?.waitUntil(work);
 }
 
 /** Store one in-memory raw NAR through the native pipeline: FastCDC-chunked
@@ -1175,6 +1205,7 @@ export async function handleCdcQuery(
 			info.nar_hash
 		)
 	) {
+		scheduleMarkUserPushed(env.ATTIC_DB, ctx, info.created_by);
 		return uploadedResult(null, 1);
 	}
 
@@ -1497,6 +1528,7 @@ export async function handleCdcComplete(
 			info.nar_hash
 		)
 	) {
+		scheduleMarkUserPushed(env.ATTIC_DB, ctx, info.created_by);
 		return uploadedResult(null, 1);
 	}
 
@@ -1785,6 +1817,7 @@ export async function handleCdcComplete(
 	);
 	recordPush(env, info.cache, { deduplicated: false, narBytes: body.nar_size });
 	invalidate();
+	scheduleMarkUserPushed(env.ATTIC_DB, ctx, info.created_by);
 	const fileSize = records.every((r) => r.fileSize != null)
 		? records.reduce((sum, r) => sum + (r.fileSize ?? 0), 0)
 		: null;
