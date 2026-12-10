@@ -1621,10 +1621,6 @@ export async function handleCdcComplete(
 	let verified = false;
 	let compressedBytes = 0;
 	let prefetchedChunks = 0;
-	// Cap speculative read-ahead held by this completion to one slot (32 MiB)
-	// so out-of-order R2 headers on later chunks can never exhaust the 64 MiB
-	// budget and self-deadlock an earlier unreserved chunk.
-	let localPrefetchBytes = 0;
 	let consuming = false;
 	const readAhead = new AbortController();
 	const signal = requestSignal
@@ -1665,39 +1661,19 @@ export async function handleCdcComplete(
 					const fileBytes = Math.min(object?.size ?? 0, CDC_MAX_COMPRESSED_CHUNK);
 					const weight = fileBytes + UPLOAD_STREAM_SLACK_BYTES;
 					// Read ahead only while the consumer already owns its reservation
-					// and this completion's prefetch stays within UPLOAD_SLOT_BYTES.
-					// Speculation never queues for memory: two completions holding
-					// reservations must not wait on each other's next chunk.
+					// and isolate-wide speculative buffers stay within UPLOAD_SLOT_BYTES,
+					// guaranteeing at least UPLOAD_SLOT_BYTES remains free for in-order
+					// chunks across concurrent completions (preventing circular wait).
 					let release: UploadAdmission | undefined;
 					let compressed: Uint8Array | null | undefined;
 					if (
 						object &&
 						consuming &&
 						!signal.aborted &&
-						localPrefetchBytes + weight <= UPLOAD_SLOT_BYTES &&
+						prefetchBytes + weight <= UPLOAD_SLOT_BYTES &&
 						uploadMemory.tryAcquire(weight)
 					) {
-						localPrefetchBytes += weight;
-						const base = uploadReservation(weight, true);
-						let counted = true;
-						const dropLocal = () => {
-							if (!counted) return;
-							counted = false;
-							localPrefetchBytes -= weight;
-						};
-						release = Object.assign(
-							() => {
-								dropLocal();
-								base();
-							},
-							{
-								shrink: base.shrink,
-								consume: () => {
-									dropLocal();
-									base.consume();
-								}
-							}
-						);
+						release = uploadReservation(weight, true);
 						try {
 							compressed = await readCompletionChunk(
 								object,

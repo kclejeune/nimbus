@@ -631,14 +631,21 @@ function gcPhases(
 				console.warn('gc: revoked_token cleanup failed', e)
 			);
 			// Reconcile user.has_pushed for pre-migration pushers or any dropped
-			// background flag update; cache-only test DBs omit the user table.
-			await db
-				.prepare(
-					'UPDATE user SET has_pushed = 1 WHERE has_pushed = 0 ' +
-						'AND EXISTS (SELECT 1 FROM object WHERE created_by = user.id)'
-				)
-				.run()
-				.catch(() => {});
+			// background flag update; skip scanning object when every user is
+			// already marked, and materialize distinct creators once (not correlated).
+			const hasUnpushedUser = await db
+				.prepare('SELECT 1 FROM user WHERE has_pushed = 0 LIMIT 1')
+				.first()
+				.catch(() => null);
+			if (hasUnpushedUser) {
+				await db
+					.prepare(
+						'UPDATE user SET has_pushed = 1 WHERE has_pushed = 0 ' +
+							'AND id IN (SELECT DISTINCT created_by FROM object WHERE created_by IS NOT NULL)'
+					)
+					.run()
+					.catch(() => {});
+			}
 		}),
 		[
 			'upstream-prune',

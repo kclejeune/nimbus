@@ -38,7 +38,8 @@ export const GET: RequestHandler = async ({ url, platform, locals }) => {
 			if (caches.length === 0) return [];
 			const ids = JSON.stringify(caches.map((c) => c.id));
 			type Row = { store_path: string; store_path_hash: string; cache_name: string };
-			// Full 32-char hash: indexed exact lookup only, no table scan.
+			// Full 32-char hash: try indexed exact lookup first; fall back to
+			// name LIKE only when no exact store-path hash matches.
 			if (isFullHash) {
 				const { results } = await read
 					.prepare(
@@ -49,11 +50,11 @@ export const GET: RequestHandler = async ({ url, platform, locals }) => {
 					)
 					.bind(ids, hashLower)
 					.all<Row>();
-				return results;
+				if (results.length > 0) return results;
 			}
 			// Split hash-prefix (indexed range on idx_object_cache_hash) from
 			// name LIKE so an OR predicate never prevents the index lookup.
-			if (isHashPrefix) {
+			if (isHashPrefix && !isFullHash) {
 				const { results } = await read
 					.prepare(
 						`SELECT store_path, store_path_hash, cache_name FROM (
