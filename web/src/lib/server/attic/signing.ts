@@ -10,8 +10,13 @@ const PKCS8_ED25519_PREFIX = Uint8Array.from([
 	0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20
 ]);
 
+const TEXT_ENCODER = new TextEncoder();
+
 function decodeBase64(b64: string): Uint8Array {
-	return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
 }
 
 function encodeBase64(bytes: Uint8Array): string {
@@ -31,10 +36,20 @@ function decodeKeypair(keypair: string): { name: string; bytes: Uint8Array } {
 	return { name, bytes };
 }
 
+const PUBLIC_KEY_CACHE_MAX = 1024;
+const publicKeyCache = new Map<string, string>();
+
 /** `{name}:{base64(seed||pub)}` -> `{name}:{base64(pub)}` */
 export function extractPublicKey(keypair: string): string {
+	const cached = publicKeyCache.get(keypair);
+	if (cached !== undefined) return cached;
 	const { name, bytes } = decodeKeypair(keypair);
-	return `${name}:${encodeBase64(bytes.slice(32))}`;
+	const pk = `${name}:${encodeBase64(bytes.subarray(32))}`;
+	if (publicKeyCache.size >= PUBLIC_KEY_CACHE_MAX) {
+		publicKeyCache.delete(publicKeyCache.keys().next().value!);
+	}
+	publicKeyCache.set(keypair, pk);
+	return pk;
 }
 
 /**
@@ -160,7 +175,7 @@ export function computeFingerprint(
 		: '/nix/store';
 	const fullRefs = references.map((r) => (r.startsWith('/') ? r : `${storeDir}/${r}`));
 	const fingerprint = `1;${storePath};${convertHashToBase32(narHash)};${narSize};${fullRefs.join(',')}`;
-	return new TextEncoder().encode(fingerprint);
+	return TEXT_ENCODER.encode(fingerprint);
 }
 
 /** Generate a fresh Nix-format Ed25519 keypair: `{name}:{base64(seed||pub)}`. */

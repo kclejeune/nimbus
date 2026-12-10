@@ -6,7 +6,7 @@ import { invalidateCacheRow } from './cache-lookup';
 import {
 	clearCandidateMemos,
 	serveCandidates,
-	candidateSnapshot,
+	readFreshCandidates,
 	chargeBackendRead,
 	internalRequest
 } from './metadata';
@@ -149,7 +149,6 @@ it('serves local narinfo in one warm loopback, with no D1 read on a warm hit', a
 	expect(prepare).not.toHaveBeenCalled();
 	expect(fetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual([
 		route(hash),
-		`/_meta/path/${hash}`,
 		`/_proxy/test/${hash}.narinfo`,
 		route(hash)
 	]);
@@ -264,7 +263,7 @@ it('serves proxy-signed upstream narinfo in one warm loopback with an absolute U
 	const prepare = vi.spyOn(fixture.db, 'prepare');
 	expect(await (await get(hash)).text()).toBe(text);
 	expect(prepare).not.toHaveBeenCalled();
-	expect(fetch).toHaveBeenCalledTimes(5);
+	expect(fetch).toHaveBeenCalledTimes(4);
 	expect(remote.fetch).toHaveBeenCalledOnce();
 });
 
@@ -564,7 +563,6 @@ it('reuses week-old metadata while refreshing a narinfo past its upstream lifeti
 		expect((await get(hash)).status).toBe(200);
 		expect(fetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual([
 			route(hash),
-			`/_meta/path/${hash}`,
 			`/_proxy_upstream/${hash}.narinfo`,
 			'/_upstream_config/v1',
 			route(hash),
@@ -607,103 +605,53 @@ it('recovers a combined transport failure without repeating nested cache loopbac
 	expect(fetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual([route(hash)]);
 });
 
-it('reuses tagged membership on an envelope refill without renewing its original age', async () => {
+it('produces a fresh cacheable envelope on refill even when /_meta has a stale entry', async () => {
 	const hash = freshHash();
 	hold(hash);
-	const { get, entries } = edge();
+	const { get, entries, fetch } = edge();
 	expect((await get(hash)).status).toBe(200);
-	const stamp = entries.get(route(hash))!.headers.get('X-Nimbus-Filled-At');
-	entries.delete(route(hash));
-	vi.useFakeTimers({ toFake: ['Date'] });
-	try {
-		vi.setSystemTime(Date.now() + 45_000);
-		const prepare = vi.spyOn(fixture.db, 'prepare');
-		expect((await get(hash)).status).toBe(200);
-		expect(
-			prepare.mock.calls.filter(([sql]) => sql.includes('o.store_path_hash = ?1'))
-		).toHaveLength(0);
-		expect(entries.get(route(hash))!.headers.get('X-Nimbus-Filled-At')).toBe(stamp);
-		expect(entries.get(route(hash))!.headers.get('Cache-Control')).toContain('max-age=3555,');
-	} finally {
-		vi.useRealTimers();
-	}
-});
-
-it('reuses stale membership during an envelope fill without a duplicate D1 read or a fresh envelope', async () => {
-	const hash = freshHash();
-	hold(hash);
-	const { get, entries } = edge();
-	expect((await get(hash)).status).toBe(200);
-	const stamp = entries.get(`/_meta/path/${hash}`)!.headers.get('X-Nimbus-Filled-At');
+	const staleAt = Date.now() - 3_601_000;
+	entries.set(`/_meta/path/${hash}`, {
+		text: JSON.stringify([{ id: 1, name: 'test', is_public: 1, priority: 40 }]),
+		storedAt: staleAt,
+		headers: new Headers({
+			'Cache-Control': 'public, max-age=3600, stale-while-revalidate=604800',
+			'X-Nimbus-Filled-At': String(staleAt)
+		})
+	});
 	entries.delete(route(hash));
 	vi.useFakeTimers({ toFake: ['Date'] });
 	try {
 		vi.setSystemTime(Date.now() + 3_601_000);
-		const read = vi.spyOn(db, 'cachesWithStorePathHash');
-		expect((await get(hash)).status).toBe(200);
-		expect(read).not.toHaveBeenCalled();
-		expect(entries.has(route(hash))).toBe(false);
-		expect(entries.get(`/_meta/path/${hash}`)!.headers.get('X-Nimbus-Filled-At')).toBe(stamp);
+		const response = await get(hash);
+		expect(response.status).toBe(200);
+		expect(entries.has(route(hash))).toBe(true);
+		expect(entries.get(route(hash))!.headers.get('Cache-Control')).toContain('max-age=3600,');
+		expect(
+			fetch.mock.calls.filter(([request]) => new URL(request.url).pathname.startsWith('/_meta/'))
+		).toHaveLength(0);
 	} finally {
 		vi.useRealTimers();
 	}
 });
 
-it('still hides a now-private object when an envelope uses stale public membership', async () => {
+it('hides a now-private object and picks up a new upload on envelope refill', async () => {
 	const hash = freshHash();
 	hold(hash);
 	const { get, entries } = edge();
 	expect((await get(hash)).status).toBe(200);
 	entries.delete(route(hash));
 	fixture.sqlite.exec('UPDATE cache SET is_public = 0 WHERE id = 1');
-	vi.useFakeTimers({ toFake: ['Date'] });
-	try {
-		vi.setSystemTime(Date.now() + 3_601_000);
-		expect((await get(hash)).status).toBe(404);
-	} finally {
-		vi.useRealTimers();
-	}
-});
-
-it('confirms stale empty membership before an upstream miss can hide a new upload', async () => {
-	const hash = freshHash();
-	hold(hash);
-	const { get, entries } = edge();
-	const storedAt = Date.now() - 301_000;
-	entries.set(`/_meta/path/${hash}`, {
-		text: '[]',
-		storedAt,
-		headers: new Headers({
-			'Cache-Control': 'public, max-age=300, stale-while-revalidate=604800, stale-if-error=0',
-			'X-Nimbus-Filled-At': String(storedAt)
-		})
-	});
+	invalidateCacheRow();
+	expect((await get(hash)).status).toBe(404);
+	entries.delete(route(hash));
+	fixture.sqlite.exec('UPDATE cache SET is_public = 1 WHERE id = 1');
+	invalidateCacheRow();
 	const response = await get(hash);
 	expect(response.status).toBe(200);
 	expect(await response.text()).toContain(`/nix/store/${hash}-test`);
-	expect(entries.has(route(hash))).toBe(false);
+	expect(entries.has(route(hash))).toBe(true);
 });
-
-it.each(['missing-stamp', 'future-stamp', 'no-stale-window', 'expired-stale-window'])(
-	'reloads candidate snapshots with %s instead of extending reuse',
-	async (reason) => {
-		const hash = freshHash();
-		const elapsed = reason === 'expired-stale-window' ? 605_101_000 : 301_000;
-		const headers = new Headers({
-			'Cache-Control': `public, max-age=300${reason === 'no-stale-window' ? '' : ', stale-while-revalidate=604800'}`,
-			Age: String(elapsed / 1000),
-			'X-Nimbus-Filled-At': String(Date.now() - elapsed)
-		});
-		if (reason === 'missing-stamp') headers.delete('X-Nimbus-Filled-At');
-		if (reason === 'future-stamp') headers.set('X-Nimbus-Filled-At', String(Date.now() + 1000));
-		const ctx = {
-			exports: { CachedStore: { fetch: async () => Response.json([], { headers }) } }
-		} as unknown as ExecutionContext;
-		const read = vi.spyOn(db, 'cachesWithStorePathHash');
-		expect(await candidateSnapshot(env, hash, ctx)).toMatchObject({ rows: [], fresh: true });
-		expect(read).toHaveBeenCalledOnce();
-	}
-);
 
 it('recovers an inner metadata body failure without caching an error envelope', async () => {
 	const hash = freshHash();
@@ -733,28 +681,13 @@ it('recovers an inner metadata body failure without caching an error envelope', 
 	expect(entries.get(route(hash))!.text).not.toContain('body reset');
 });
 
-it('does not charge candidate snapshot reads after envelope admission, including a stale retry', async () => {
+it('does not charge direct candidate reads after envelope admission', async () => {
 	let charges = 0;
 	const limit = vi.fn(async () => ({ success: ++charges === 1 }));
 	const admittedEnv = { ...env, BACKEND_READ_LIMITER: { limit } } as unknown as App.Platform['env'];
 	await chargeBackendRead(admittedEnv, internalRequest(admittedEnv, '/envelope', '192.0.2.1'));
 	const hash = freshHash();
-	expect((await candidateSnapshot(admittedEnv, hash)).rows).toEqual([]);
-	const ctx = {
-		exports: {
-			CachedStore: {
-				fetch: async () =>
-					Response.json([], {
-						headers: {
-							'Cache-Control': 'public, max-age=300',
-							Age: '301',
-							'X-Nimbus-Filled-At': String(Date.now() - 301_000)
-						}
-					})
-			}
-		}
-	} as unknown as ExecutionContext;
-	expect((await candidateSnapshot(admittedEnv, hash, ctx)).rows).toEqual([]);
+	expect((await readFreshCandidates(admittedEnv, 'path', hash)).rows).toEqual([]);
 	expect(limit).toHaveBeenCalledOnce();
 });
 

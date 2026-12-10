@@ -2,7 +2,26 @@
 // over the service binding on behalf of a user. Mirrors the claim shape the
 // attic token crate validates (namespace `https://jwt.attic.rs/v1`).
 
+import { cachedKeyImport } from './attic/signing';
+
 const CLAIM_NAMESPACE = 'https://jwt.attic.rs/v1';
+const TEXT_ENCODER = new TextEncoder();
+const signKeys = new Map<string, Promise<CryptoKey>>();
+
+function importSignKeyCached(secretBase64: string): Promise<CryptoKey> {
+	return cachedKeyImport(signKeys, secretBase64, (b64) => {
+		const bin = atob(b64);
+		const secret = new Uint8Array(bin.length);
+		for (let i = 0; i < bin.length; i++) secret[i] = bin.charCodeAt(i);
+		return crypto.subtle.importKey(
+			'raw',
+			secret as BufferSource,
+			{ name: 'HMAC', hash: 'SHA-256' },
+			false,
+			['sign']
+		);
+	});
+}
 
 /** Nimbus extension claims (server-wide permissions, ignored by attic verifiers). */
 export const NIMBUS_CLAIM_NAMESPACE = 'https://nimbus.kclj.io/v1';
@@ -34,7 +53,7 @@ function base64url(bytes: Uint8Array): string {
 }
 
 function base64urlJson(value: unknown): string {
-	return base64url(new TextEncoder().encode(JSON.stringify(value)));
+	return base64url(TEXT_ENCODER.encode(JSON.stringify(value)));
 }
 
 /**
@@ -67,15 +86,8 @@ export async function mintAtticToken(
 
 	const signingInput = `${base64urlJson(header)}.${base64urlJson(payload)}`;
 
-	const secret = Uint8Array.from(atob(secretBase64), (c) => c.charCodeAt(0));
-	const key = await crypto.subtle.importKey(
-		'raw',
-		secret,
-		{ name: 'HMAC', hash: 'SHA-256' },
-		false,
-		['sign']
-	);
-	const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(signingInput));
+	const key = await importSignKeyCached(secretBase64);
+	const sig = await crypto.subtle.sign('HMAC', key, TEXT_ENCODER.encode(signingInput));
 
 	return `${signingInput}.${base64url(new Uint8Array(sig))}`;
 }

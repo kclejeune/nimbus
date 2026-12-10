@@ -29,6 +29,12 @@ export function withRequestSpan<T>(
 	fn: () => Promise<T>
 ): Promise<T> {
 	const tracing = tracingOf(ctx);
+	if (
+		!tracing ||
+		(typeof tracing.getActiveSpan !== 'function' && typeof tracing.enterSpan !== 'function')
+	) {
+		return fn();
+	}
 	const route = template.slice(template.indexOf(' ') + 1);
 	const annotate = (span?: Span) => {
 		span?.setAttribute('http.route', route);

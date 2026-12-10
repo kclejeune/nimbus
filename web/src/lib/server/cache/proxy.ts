@@ -3,10 +3,11 @@
 // the re-signing store path in store.ts.
 
 import { AsyncMemo } from './async-memo';
-import type { D1Database } from '@cloudflare/workers-types';
 import { permissionForCache, type VerifiedToken } from '../attic/token';
 import { generateKeypair } from '../attic/signing';
-import { dbFirst, dbRun, readSession, TOUCH_GRANULARITY_MS, type LiveCacheRow } from './db';
+import { dbFirst, dbRun, TOUCH_GRANULARITY_MS, type LiveCacheRow } from './db';
+import { hedgedReplicaRead } from './read-hedge';
+import type { ExecutionContext } from './platform';
 import { TtlMemo } from './ttl-memo';
 
 type Env = App.Platform['env'];
@@ -104,20 +105,20 @@ export function proxyKeyName(env: Env): string {
 // read per isolate suffices — same idea as the signing-key cache in signing.ts.
 const proxyKeypair = new AsyncMemo<string>(Number.MAX_SAFE_INTEGER, 1);
 
-export function getProxyKeypair(env: Env): Promise<string> {
-	return proxyKeypair.get('key', () => loadProxyKeypair(env));
+export function getProxyKeypair(env: Env, ctx?: ExecutionContext): Promise<string> {
+	return proxyKeypair.get('key', () => loadProxyKeypair(env, ctx));
 }
 
-async function loadProxyKeypair(env: Env): Promise<string> {
+async function loadProxyKeypair(env: Env, ctx?: ExecutionContext): Promise<string> {
 	const read = (db: Env['ATTIC_DB']) =>
 		dbFirst<{ value: string }>(
 			db.prepare("SELECT value FROM server_config WHERE key = 'proxy_keypair'")
 		);
 
-	// Replica read: the key never changes once written, and the raw binding
-	// routes to the primary — whose queue this per-cold-isolate read helped
-	// back up during mass-query bursts (2026-08-22, "queued for too long").
-	const existing = await read(readSession(env.ATTIC_DB));
+	// Hedged replica read: the key never changes once written, and hedging
+	// bounds regional replica stalls without putting cold-isolate traffic onto
+	// the primary during normal operation.
+	const existing = await hedgedReplicaRead(env.ATTIC_DB, ctx, read);
 	if (existing) return existing.value;
 
 	const keypair = await generateKeypair(proxyKeyName(env));

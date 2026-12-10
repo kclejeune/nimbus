@@ -798,7 +798,7 @@ async function handleProxyNarInfo(
 
 	let pk: string | null = null;
 	try {
-		pk = extractPublicKey(await measure('proxyKeypair', () => getProxyKeypair(env)));
+		pk = extractPublicKey(await measure('proxyKeypair', () => getProxyKeypair(env, ctx)));
 	} catch {
 		// keypair unavailable: serve unsigned/stored-sig variant unkeyed
 	}

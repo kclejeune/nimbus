@@ -144,14 +144,17 @@ export function guardBody(response: Response, request: Request, abort: AbortCont
 	const cancel = (reason: unknown) => {
 		if (finished) return;
 		logBody('cancelled');
-		console.log(
-			JSON.stringify({
-				event: 'nimbus.body.cancel',
-				path: new URL(request.url).pathname,
-				...details(),
-				reason: String(reason)
-			})
-		);
+		// Skip tiny non-aborted disposals (e.g. disposeLoopback on 404 bodies).
+		if (bytes >= BODY_READ_BYTES || (expected ?? 0) >= BODY_READ_BYTES || request.signal.aborted) {
+			console.log(
+				JSON.stringify({
+					event: 'nimbus.body.cancel',
+					path: new URL(request.url).pathname,
+					...details(),
+					reason: String(reason)
+				})
+			);
+		}
 		stop(reason);
 	};
 	const fail = (error: unknown, reason = 'body_error') => {

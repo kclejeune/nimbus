@@ -235,8 +235,23 @@ export function countD1(statements: number, results?: Pick<D1Result, 'meta'>[]):
 	}
 }
 
-export function routeTemplate(request: Request): string {
-	const parts = new URL(request.url).pathname.split('/').filter(Boolean);
+const KNOWN_V1_OPS = new Set([
+	'upload-path',
+	'get-missing-paths',
+	'gc',
+	'tokens',
+	'caches',
+	'cache-config',
+	'cache-integrity',
+	'pin',
+	'gc-root',
+	'auth-config',
+	'cli'
+]);
+const INTEGRITY_OPS = new Set(['check', 'purge-plan', 'purge-apply', 'purge-replay']);
+
+export function routeTemplate(request: Request, pathname?: string): string {
+	const parts = (pathname ?? new URL(request.url).pathname).split('/').filter(Boolean);
 	let path: string;
 	if (parts[0] === '_upstream_nar') path = '/_upstream_nar/:scope/:file';
 	else if (parts[0] === '_upstream_config') path = '/_upstream_config/:version';
@@ -253,30 +268,12 @@ export function routeTemplate(request: Request): string {
 	else if (parts.at(-1)?.endsWith('.narinfo'))
 		path = parts.length === 1 ? '/:hash.narinfo' : '/:cache/:hash.narinfo';
 	else if (parts[0] === '_api' && parts[1] === 'v1') {
-		const known = [
-			'upload-path',
-			'get-missing-paths',
-			'gc',
-			'tokens',
-			'caches',
-			'cache-config',
-			'cache-integrity',
-			'pin',
-			'gc-root',
-			'auth-config',
-			'cli'
-		];
-		const operation = known.includes(parts[2]) ? parts[2] : ':operation';
+		const operation = KNOWN_V1_OPS.has(parts[2]) ? parts[2] : ':operation';
 		path = `/_api/v1/${operation}`;
 		if (operation === 'upload-path' && parts[3] === 'chunks')
 			path += parts[4] === 'complete' ? '/chunks/complete' : parts[4] ? '/chunks/:hash' : '/chunks';
 		else if (operation === 'cache-integrity')
-			path +=
-				'/:cache' +
-				(parts.length > 4 &&
-				['check', 'purge-plan', 'purge-apply', 'purge-replay'].includes(parts[4])
-					? '/' + parts[4]
-					: '');
+			path += '/:cache' + (parts.length > 4 && INTEGRITY_OPS.has(parts[4]) ? '/' + parts[4] : '');
 		else if (parts.length > 3) path += '/:id';
 	} else
 		path =

@@ -50,7 +50,8 @@ function confirmedOrDeferred(result: { confirmed: boolean }, urgent: boolean) {
  */
 export class CachedStore extends WorkerEntrypoint {
 	async fetch(request: Request) {
-		const route = routeTemplate(request);
+		const pathname = new URL(request.url).pathname;
+		const route = routeTemplate(request, pathname);
 		// Logged on entry, not exit: a "Worker hung" cancellation emits no
 		// nimbus.latency line and traces are sampled, so without this the
 		// stuck route is unknowable after the fact.
@@ -58,7 +59,7 @@ export class CachedStore extends WorkerEntrypoint {
 			JSON.stringify({
 				event: 'nimbus.store',
 				route,
-				path: new URL(request.url).pathname,
+				path: pathname,
 				requestId: request.headers.get(STORE_REQUEST_ID_HEADER)
 			})
 		);
@@ -219,19 +220,26 @@ export class CachedStore extends WorkerEntrypoint {
 	}
 }
 
+let cachedBaseUrl: string | undefined;
+let cachedCacheHost: string | undefined;
+
 /** Whether the request is addressed to the binary-cache hostname. */
-function isCacheHost(request: Request, cacheBaseUrl?: string): boolean {
+function isCacheHost(url: URL, request: Request, cacheBaseUrl?: string): boolean {
 	if (!cacheBaseUrl) return false;
-	const cacheHost = new URL(cacheBaseUrl).host;
+	if (cacheBaseUrl !== cachedBaseUrl) {
+		cachedCacheHost = new URL(cacheBaseUrl).host;
+		cachedBaseUrl = cacheBaseUrl;
+	}
 	// The Host header can be rewritten by local dev proxies, so accept a match
 	// on either the URL host or the raw header.
-	return new URL(request.url).host === cacheHost || request.headers.get('host') === cacheHost;
+	return url.host === cachedCacheHost || request.headers.get('host') === cachedCacheHost;
 }
 
 export default {
 	async fetch(request: Request, env: Env, ctx: unknown) {
-		if (isCacheHost(request, env.CACHE_BASE_URL)) {
-			const route = routeTemplate(request);
+		const url = new URL(request.url);
+		if (isCacheHost(url, request, env.CACHE_BASE_URL)) {
+			const route = routeTemplate(request, url.pathname);
 			return withRequestSpan(ctx, route, 'gateway', () =>
 				handleCacheApi(request, env, ctx as App.Platform['ctx'], route)
 			);

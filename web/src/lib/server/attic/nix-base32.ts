@@ -3,6 +3,18 @@
 
 const ALPHABET = '0123456789abcdfghijklmnpqrsvwxyz';
 
+const BASE32_DECODE = new Int8Array(128).fill(-1);
+for (let i = 0; i < ALPHABET.length; i++) BASE32_DECODE[ALPHABET.charCodeAt(i)] = i;
+
+const HEX_TABLE: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
+const HEX_NIBBLE = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_NIBBLE[48 + i] = i;
+for (let i = 0; i < 6; i++) {
+	HEX_NIBBLE[65 + i] = 10 + i;
+	HEX_NIBBLE[97 + i] = 10 + i;
+}
+
 export function toNixBase32(bytes: Uint8Array): string {
 	if (bytes.length === 0) return '';
 	const len = Math.ceil((bytes.length * 8) / 5);
@@ -23,9 +35,9 @@ export function fromNixBase32(s: string): Uint8Array {
 	const size = Math.floor((s.length * 5) / 8);
 	const bytes = new Uint8Array(size);
 	for (let n = 0; n < s.length; n++) {
-		const c = s[s.length - n - 1];
-		const digit = ALPHABET.indexOf(c);
-		if (digit === -1) throw new Error(`Invalid nix-base32 character: ${c}`);
+		const code = s.charCodeAt(s.length - n - 1);
+		const digit = code < 128 ? BASE32_DECODE[code] : -1;
+		if (digit === -1) throw new Error(`Invalid nix-base32 character: ${s[s.length - n - 1]}`);
 		const b = n * 5;
 		const i = b >> 3;
 		const j = b & 7;
@@ -38,13 +50,20 @@ export function fromNixBase32(s: string): Uint8Array {
 }
 
 export function bytesToHex(bytes: Uint8Array): string {
-	return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+	let out = '';
+	for (let i = 0; i < bytes.length; i++) out += HEX_TABLE[bytes[i]];
+	return out;
 }
 
 export function hexToBytes(hex: string): Uint8Array {
-	const bytes = new Uint8Array(hex.length / 2);
-	for (let i = 0; i < bytes.length; i++) {
-		bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+	const len = hex.length >> 1;
+	const bytes = new Uint8Array(len);
+	for (let i = 0; i < len; i++) {
+		const c1 = hex.charCodeAt(i * 2);
+		const c2 = hex.charCodeAt(i * 2 + 1);
+		const hi = c1 < 128 ? HEX_NIBBLE[c1] : -1;
+		const lo = c2 < 128 ? HEX_NIBBLE[c2] : -1;
+		bytes[i] = hi >= 0 && lo >= 0 ? (hi << 4) | lo : parseInt(hex.slice(i * 2, i * 2 + 2), 16);
 	}
 	return bytes;
 }
