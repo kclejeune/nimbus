@@ -514,3 +514,35 @@ func TestCheckReferencesParallelBatchesPreserveOrder(t *testing.T) {
 		t.Fatalf("missing order mismatch: got %d items, want %d", len(got.Missing), len(want))
 	}
 }
+
+func TestGetMissingPathsRecordsZstdUploadCapability(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Cache  string   `json:"cache"`
+			Hashes []string `json:"store_path_hashes"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Cache == "zstd-cache" {
+			w.Header().Set("X-Nimbus-Upload-Compression", "zstd")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"missing_paths": body.Hashes})
+	}))
+	defer server.Close()
+
+	c := New(server.URL, "tok")
+	if c.SupportsZstdUpload("zstd-cache") {
+		t.Fatal("expected false before GetMissingPaths")
+	}
+	if _, err := c.GetMissingPaths(t.Context(), "zstd-cache", []string{"a"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if !c.SupportsZstdUpload("zstd-cache") {
+		t.Fatal("expected zstd-cache to advertise zstd upload support")
+	}
+	if _, err := c.GetMissingPaths(t.Context(), "plain-cache", []string{"a"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if c.SupportsZstdUpload("plain-cache") {
+		t.Fatal("expected plain-cache not to advertise zstd upload support")
+	}
+}

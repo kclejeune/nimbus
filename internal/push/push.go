@@ -23,13 +23,20 @@ import (
 	"github.com/kclejeune/nimbus/internal/nix"
 )
 
-// Client compression avoids the large raw uploads that spend seconds in
-// server-side WASM. Keep smaller NARs on the one-request path; the chunked
-// path also pays for a query, two dump passes and whole-NAR verification.
-const chunkedThreshold = 64 * 1024 * 1024
+// Client compression avoids raw uploads that spend seconds in server-side
+// WASM. When the server advertises client-side zstd support for a zstd cache,
+// NARs >= zstdChunkedThreshold (matching the server's 8 MiB NAR_CHUNK_THRESHOLD)
+// use client-side CDC and smaller NARs upload pre-compressed on PUT
+// /_api/v1/upload-path — eliminating server-side WASM compression across all
+// sizes. Older Workers and non-zstd caches keep the 64 MiB chunked cutoff.
+const (
+	zstdChunkedThreshold     = 8 * 1024 * 1024
+	chunkedThreshold         = 64 * 1024 * 1024
+	maxPrecompressedBodySize = zstdChunkedThreshold + 64*1024
+)
 
-// Servers without the chunk extension can still receive the newly chunked
-// 64–100 MiB range as a regular upload, as they did before the cutoff changed.
+// Servers without the chunk extension can still receive NARs below 100 MiB as
+// a regular upload, falling back from chunked uploads on 404/405/501.
 const rawUploadLimit = 100 * 1024 * 1024
 
 // Small NARs on the simple path are dumped once into a pooled memory buffer
@@ -81,17 +88,11 @@ func releaseChunkBuf(b []byte) {
 	chunkBufPool.Put(&b)
 }
 
-// Process-wide encoders: a per-path encoder would multiply their states
-// (and memory) by the number of paths in flight. Existing large uploads keep
-// SpeedBetterCompression's CPU/ratio tradeoff. The newly client-compressed
-// 64–100 MiB range uses Best to stay near the server's previous stored size;
-// Better made benchmark binaries ~8% larger and would slow subsequent pulls.
-// Both encoders share uploadSlots, so their active work is bounded together.
-// Two medium-upload encoder states bound the extra retained codec memory.
-var (
-	chunkEncoder       = sharedEncoder(zstd.SpeedBetterCompression, chunkUploadJobs)
-	mediumChunkEncoder = sharedEncoder(zstd.SpeedBestCompression, 2)
-)
+// Process-wide zstd encoder: a per-path encoder would multiply codec state
+// and memory by the number of paths in flight. Unified on SpeedBetterCompression
+// across both chunked uploads and single-chunk pre-compressed uploads for high
+// throughput without the 5-15x CPU penalty and extra memory of SpeedBestCompression.
+var chunkEncoder = sharedEncoder(zstd.SpeedBetterCompression, chunkUploadJobs)
 
 func sharedEncoder(level zstd.EncoderLevel, concurrency int) func() (*zstd.Encoder, error) {
 	return sync.OnceValues(func() (*zstd.Encoder, error) {
@@ -331,7 +332,11 @@ func (p *Pusher) uploadOne(
 
 	var result *api.UploadResult
 	var err error
-	if info.NarSize >= chunkedThreshold {
+	threshold := int64(chunkedThreshold)
+	if p.Client.SupportsZstdUpload(p.Cache) {
+		threshold = zstdChunkedThreshold
+	}
+	if info.NarSize >= threshold {
 		result, err = p.uploadChunked(ctx, info, sent)
 	} else {
 		result, err = p.uploadSimple(ctx, info, sent)
@@ -369,17 +374,50 @@ func (p *Pusher) narInfo(info nix.PathInfo) *api.NarInfo {
 	return narInfo
 }
 
-// uploadSimple uploads the raw NAR; the server compresses. Small NARs are
-// dumped once into a dedicated, length-capped memory buffer on first admission
-// so transport retries are free and avoid per-path pipe/goroutine overhead
-// without ever recycling memory that net/http may still be reading. Larger
-// NARs stream through an io.Pipe and re-dump on retry. Each replay restarts
-// the sent count from zero.
+// uploadSimple uploads a single-request NAR on PUT /_api/v1/upload-path.
+// When the server advertised client-side zstd support for this cache and the
+// NAR fits below the 8 MiB single-chunk threshold, the client compresses it
+// natively into a dedicated slice and sends X-Nimbus-Nar-Compression: zstd,
+// avoiding both uncompressed wire transfer and server-side WASM compression.
+// Otherwise, small NARs (<= 4 MiB) buffer once in memory and larger ones
+// stream over an io.Pipe. Each replay restarts the sent count from zero.
 func (p *Pusher) uploadSimple(
 	ctx context.Context,
 	info nix.PathInfo,
 	sent func(int64),
 ) (*api.UploadResult, error) {
+	if p.Client.SupportsZstdUpload(p.Cache) &&
+		info.NarSize > 0 &&
+		info.NarSize < zstdChunkedThreshold {
+		payload, compression, err := preparePrecompressedNar(ctx, info)
+		if err != nil {
+			return nil, err
+		}
+		var attempt int
+		result, err := p.Client.UploadPathWithCompression(
+			ctx,
+			p.narInfo(info),
+			func() (io.ReadCloser, error) {
+				if attempt > 0 {
+					sent(0)
+				}
+				attempt++
+				return &countingReader{
+					ReadCloser:  io.NopCloser(bytes.NewReader(payload)),
+					wireSize:    int64(len(payload)),
+					logicalSize: info.NarSize,
+					sent:        sent,
+				}, nil
+			},
+			int64(len(payload)),
+			compression,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("upload: %w", err)
+		}
+		return result, nil
+	}
+
 	if info.NarSize >= 0 && info.NarSize <= smallNarBufferLimit {
 		var cached []byte
 		var dumped bool
@@ -570,11 +608,7 @@ func (p *Pusher) uploadMissingChunks(
 	if len(missing) == 0 {
 		return nil
 	}
-	encoder := chunkEncoder
-	if info.NarSize < rawUploadLimit {
-		encoder = mediumChunkEncoder
-	}
-	enc, err := encoder()
+	enc, err := chunkEncoder()
 	if err != nil {
 		return err
 	}
@@ -751,6 +785,46 @@ func (w *sliceChunkWriter) cleanup() {
 	}
 }
 
+// preparePrecompressedNar dumps a <8 MiB NAR and zstd-compresses it under the
+// process-wide hashSlots cap so high -j values cannot multiply raw dump
+// buffers while releasing the raw bytes as soon as encoding finishes.
+func preparePrecompressedNar(
+	ctx context.Context,
+	info nix.PathInfo,
+) (payload []byte, compression string, err error) {
+	enc, err := chunkEncoder()
+	if err != nil {
+		return nil, "", err
+	}
+	select {
+	case hashSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+	defer func() { <-hashSlots }()
+
+	buf := bytes.NewBuffer(make([]byte, 0, int(info.NarSize)))
+	lw := &limitedBufferWriter{buf: buf, limit: info.NarSize}
+	if err := nix.DumpPath(ctx, lw, info.Path); err != nil {
+		return nil, "", fmt.Errorf("dumping NAR: %w", err)
+	}
+	raw := buf.Bytes()
+	if int64(len(raw)) != info.NarSize {
+		return nil, "", fmt.Errorf(
+			"NAR dump size mismatch: got %d bytes, expected %d",
+			len(raw),
+			info.NarSize,
+		)
+	}
+	compressed := enc.EncodeAll(raw, nil)
+	if int64(len(compressed)) > maxPrecompressedBodySize {
+		// Rare incompressible NAR near 8 MiB: send the already-dumped raw
+		// bytes instead of exceeding the server's pre-compressed body cap.
+		return raw, "", nil
+	}
+	return compressed, "zstd", nil
+}
+
 // limitedBufferWriter caps in-memory NAR buffering at the registered NarSize
 // so a mismatching or unexpected dump cannot allocate unbounded memory.
 type limitedBufferWriter struct {
@@ -773,20 +847,31 @@ func (w *limitedBufferWriter) Write(p []byte) (int, error) {
 // so reporting each read would throttle the upload on render cost.
 const progressGranularity = 1 << 20
 
-// countingReader reports the cumulative bytes the transport has consumed
-// from a NAR stream, once per progressGranularity and at end of stream.
+// countingReader reports the cumulative logical NAR bytes the transport has
+// consumed from a stream, once per progressGranularity and at end of stream.
+// When uploading a pre-compressed body (wireSize != logicalSize), wire bytes
+// are scaled proportionally to logicalSize so progress bars reach 100%.
 type countingReader struct {
 	io.ReadCloser
-	n, reported int64
-	sent        func(int64)
+	n, reported           int64
+	wireSize, logicalSize int64
+	sent                  func(int64)
 }
 
 func (r *countingReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	r.n += int64(n)
-	if r.n-r.reported >= progressGranularity || (err != nil && r.n > r.reported) {
-		r.reported = r.n
-		r.sent(r.n)
+	logical := r.n
+	if r.wireSize > 0 && r.logicalSize > 0 {
+		if errors.Is(err, io.EOF) || r.n >= r.wireSize {
+			logical = r.logicalSize
+		} else {
+			logical = min(r.logicalSize, (r.n*r.logicalSize)/r.wireSize)
+		}
+	}
+	if logical-r.reported >= progressGranularity || (err != nil && logical > r.reported) {
+		r.reported = logical
+		r.sent(logical)
 	}
 	return n, err
 }

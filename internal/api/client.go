@@ -19,10 +19,30 @@ import (
 )
 
 type Client struct {
-	endpoint string
-	token    string
-	hc       *http.Client
-	uploads  uploadGate
+	endpoint     string
+	token        string
+	hc           *http.Client
+	uploads      uploadGate
+	zstdUploadMu sync.RWMutex
+	zstdUpload   map[string]bool
+}
+
+// SupportsZstdUpload reports whether the server advertised client-side zstd
+// support on PUT /_api/v1/upload-path for cache during GetMissingPaths.
+func (c *Client) SupportsZstdUpload(cache string) bool {
+	c.zstdUploadMu.RLock()
+	ok := c.zstdUpload[cache]
+	c.zstdUploadMu.RUnlock()
+	return ok
+}
+
+func (c *Client) setZstdUpload(cache string, supported bool) {
+	c.zstdUploadMu.Lock()
+	if c.zstdUpload == nil {
+		c.zstdUpload = make(map[string]bool)
+	}
+	c.zstdUpload[cache] = supported
+	c.zstdUploadMu.Unlock()
 }
 
 func New(endpoint, token string) *Client {
@@ -397,23 +417,40 @@ func (c *Client) queryMissingPaths(
 	hashes []string,
 	ignoreUpstreamFilter bool,
 ) (missing, deferred []string, err error) {
-	var out struct {
-		MissingPaths  []string `json:"missing_paths"`
-		DeferredPaths []string `json:"deferred_paths"`
-	}
 	body := map[string]any{"cache": cache, "store_path_hashes": hashes}
 	if ignoreUpstreamFilter {
 		body["ignore_upstream_cache_filter"] = true
 	}
-	if err := c.doJSON(
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	req, err := c.newRequest(
 		withReplay(ctx),
 		http.MethodPost,
 		"/_api/v1/get-missing-paths",
-		body,
-		&out,
-	); err != nil {
+		bytes.NewReader(data),
+	)
+	if err != nil {
 		return nil, nil, err
 	}
+	req.Header.Set("Content-Type", "application/json")
+	res, attempts, err := c.do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	zstdSupported := strings.EqualFold(
+		strings.TrimSpace(res.Header.Get("X-Nimbus-Upload-Compression")),
+		"zstd",
+	)
+	var out struct {
+		MissingPaths  []string `json:"missing_paths"`
+		DeferredPaths []string `json:"deferred_paths"`
+	}
+	if err := decodeOrError(res, &out, attempts); err != nil {
+		return nil, nil, err
+	}
+	c.setZstdUpload(cache, zstdSupported)
 	return out.MissingPaths, out.DeferredPaths, nil
 }
 
@@ -446,6 +483,19 @@ func (c *Client) UploadPath(
 	nar func() (io.ReadCloser, error),
 	size int64,
 ) (*UploadResult, error) {
+	return c.UploadPathWithCompression(ctx, info, nar, size, "")
+}
+
+// UploadPathWithCompression uploads a NAR on PUT /_api/v1/upload-path. When
+// compression is non-empty (e.g. "zstd"), it sets X-Nimbus-Nar-Compression and
+// size is the compressed wire body length.
+func (c *Client) UploadPathWithCompression(
+	ctx context.Context,
+	info *NarInfo,
+	nar func() (io.ReadCloser, error),
+	size int64,
+	compression string,
+) (*UploadResult, error) {
 	header, err := json.Marshal(info)
 	if err != nil {
 		return nil, err
@@ -457,6 +507,9 @@ func (c *Client) UploadPath(
 	req.GetBody = nar
 	req.Header.Set("X-Attic-Nar-Info", string(header))
 	req.Header.Set("Content-Type", "application/octet-stream")
+	if compression != "" {
+		req.Header.Set("X-Nimbus-Nar-Compression", compression)
+	}
 	req.ContentLength = size
 
 	res, attempts, err := c.do(req)

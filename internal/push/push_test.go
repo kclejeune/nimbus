@@ -390,3 +390,105 @@ func TestLimitedBufferWriterCapsGrowth(t *testing.T) {
 		t.Fatal("expected error when write exceeds registered NarSize limit")
 	}
 }
+
+func TestUploadSimplePrecompressedZstd(t *testing.T) {
+	dir := t.TempDir()
+	sample := filepath.Join(dir, "compressible")
+	// 128 KiB of highly compressible content so wire size << logical NAR size.
+	if err := os.WriteFile(
+		sample,
+		bytes.Repeat([]byte("nimbus-zstd-payload-"), 6400),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	var rawNar bytes.Buffer
+	if err := nix.DumpPath(context.Background(), &rawNar, sample); err != nil {
+		t.Fatal(err)
+	}
+	rawSum := sha256.Sum256(rawNar.Bytes())
+	rawHash := hex.EncodeToString(rawSum[:])
+
+	var wireLen int64
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_api/v1/get-missing-paths":
+			w.Header().Set("X-Nimbus-Upload-Compression", "zstd")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"missing_paths":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}`)
+		case "/_api/v1/upload-path":
+			attempts++
+			if got := r.Header.Get("X-Nimbus-Nar-Compression"); got != "zstd" {
+				t.Errorf("X-Nimbus-Nar-Compression = %q, want zstd", got)
+			}
+			wireBytes, err := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(500)
+				return
+			}
+			wireLen = int64(len(wireBytes))
+			if r.ContentLength != wireLen {
+				t.Errorf("Content-Length = %d, want %d", r.ContentLength, wireLen)
+			}
+			zr, err := zstd.NewReader(bytes.NewReader(wireBytes))
+			if err != nil {
+				t.Errorf("zstd.NewReader: %v", err)
+				w.WriteHeader(400)
+				return
+			}
+			decompressed, err := io.ReadAll(zr)
+			zr.Close()
+			if err != nil || !bytes.Equal(decompressed, rawNar.Bytes()) {
+				t.Errorf("decompressed NAR mismatch (err=%v, len=%d)", err, len(decompressed))
+				w.WriteHeader(400)
+				return
+			}
+			if attempts == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"kind":"uploaded"}`)
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	client := api.New(server.URL, "token")
+	if _, err := client.GetMissingPaths(
+		context.Background(),
+		"test",
+		[]string{strings.Repeat("a", 32)},
+		false,
+	); err != nil {
+		t.Fatal(err)
+	}
+	p := Pusher{Client: client, Cache: "test"}
+	var lastSent int64
+	_, err := p.uploadOne(
+		context.Background(),
+		nix.PathInfo{
+			Path:    sample,
+			NarHash: "sha256:" + rawHash,
+			NarSize: int64(rawNar.Len()),
+		},
+		func(n int64) { lastSent = n },
+	)
+	if err != nil {
+		t.Fatalf("uploadOne: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2 (retry succeeded)", attempts)
+	}
+	if wireLen >= int64(rawNar.Len())/10 {
+		t.Fatalf("expected strong zstd compression: wire=%d, raw=%d", wireLen, rawNar.Len())
+	}
+	if lastSent != int64(rawNar.Len()) {
+		t.Fatalf("lastSent = %d, want logical NAR size %d", lastSent, rawNar.Len())
+	}
+}
