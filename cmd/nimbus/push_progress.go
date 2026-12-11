@@ -122,11 +122,13 @@ type pushProgressModel struct {
 	completed      int
 	completedBytes int64
 	// active is in start order, which is the display order.
-	active   []*activeUpload
-	failures []string
-	started  time.Time
-	finished time.Time
-	width    int
+	active    []*activeUpload
+	failures  []string
+	started   time.Time
+	finished  time.Time
+	width     int
+	nameWidth int
+	nameStyle lipgloss.Style
 }
 
 func newPushProgressModel() pushProgressModel {
@@ -134,13 +136,15 @@ func newPushProgressModel() pushProgressModel {
 	bar := cliui.NewBar(64)
 	pathBar := cliui.NewBar(16)
 	pathBar.PercentageStyle = cliui.Muted
-	return pushProgressModel{
+	m := pushProgressModel{
 		spinner: spin,
 		bar:     bar,
 		pathBar: pathBar,
 		stage:   "Preparing push",
 		width:   80,
 	}
+	m.updateNameStyle()
+	return m
 }
 
 func (m pushProgressModel) Init() tea.Cmd { return m.spinner.Tick }
@@ -210,6 +214,12 @@ func (m pushProgressModel) upload(path string) *activeUpload {
 func (m *pushProgressModel) resizeBar() {
 	// Leave a little room so terminals do not wrap at the rightmost column.
 	m.bar.SetWidth(min(72, max(1, m.width-2)))
+	m.updateNameStyle()
+}
+
+func (m *pushProgressModel) updateNameStyle() {
+	m.nameWidth = max(8, min(40, m.width/3))
+	m.nameStyle = lipgloss.NewStyle().Width(m.nameWidth).Inline(true)
 }
 
 func (m pushProgressModel) View() tea.View {
@@ -317,9 +327,7 @@ func (m pushProgressModel) activeLines() []string {
 func (m pushProgressModel) activeLine(a *activeUpload) string {
 	// The name column is truncated so the numbers survive a narrow terminal;
 	// the whole row is truncated once more for the pathological case.
-	nameWidth := max(8, min(40, m.width/3))
-	name := lipgloss.NewStyle().Width(nameWidth).Inline(true).
-		Render(ansi.Truncate(nix.BaseName(a.path), nameWidth, "…"))
+	name := m.nameStyle.Render(ansi.Truncate(nix.BaseName(a.path), m.nameWidth, "…"))
 	return m.truncate(fmt.Sprintf(
 		"  %s %s  %s",
 		name,

@@ -222,3 +222,160 @@ func TestUploadOneStrategies(t *testing.T) {
 		})
 	}
 }
+
+func TestSliceChunkWriterMixedDuplicateAndMutationDetection(t *testing.T) {
+	chunks := [][]byte{
+		bytes.Repeat([]byte("A"), 1024),
+		bytes.Repeat([]byte("B"), 2048),
+		bytes.Repeat([]byte("A"), 1024), // duplicate of chunk 0
+		bytes.Repeat([]byte("C"), 513),
+	}
+	descs := make([]api.ChunkDesc, len(chunks))
+	var stream []byte
+	for i, c := range chunks {
+		sum := sha256.Sum256(c)
+		descs[i] = api.ChunkDesc{Hash: hex.EncodeToString(sum[:]), Size: int64(len(c))}
+		stream = append(stream, c...)
+	}
+
+	// Mark chunk 0 (and its duplicate chunk 2) + chunk 3 missing; chunk 1 present.
+	missing := map[string]bool{
+		descs[0].Hash: true,
+		descs[3].Hash: true,
+	}
+	var uploaded []string
+	w := &sliceChunkWriter{
+		descs:   descs,
+		missing: missing,
+		queued:  make(map[string]bool),
+		hasher:  sha256.New(),
+		onMissing: func(desc api.ChunkDesc, raw []byte) error {
+			defer releaseChunkBuf(raw)
+			sum := sha256.Sum256(raw)
+			if hex.EncodeToString(sum[:]) != desc.Hash {
+				t.Errorf("uploaded chunk payload mismatch for %s", desc.Hash)
+			}
+			uploaded = append(uploaded, desc.Hash)
+			return nil
+		},
+	}
+	defer w.cleanup()
+
+	// Feed awkward fragment sizes that straddle every chunk boundary.
+	for off := 0; off < len(stream); off += 333 {
+		if _, err := w.Write(stream[off:min(off+333, len(stream))]); err != nil {
+			t.Fatalf("Write at %d: %v", off, err)
+		}
+	}
+	if err := w.finish(); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if len(uploaded) != 2 || uploaded[0] != descs[0].Hash || uploaded[1] != descs[3].Hash {
+		t.Fatalf(
+			"uploaded = %v, want [%s, %s] (duplicate skipped)",
+			uploaded,
+			descs[0].Hash,
+			descs[3].Hash,
+		)
+	}
+
+	// Verify extra trailing byte fails.
+	if _, err := w.Write([]byte("!")); err == nil {
+		t.Fatal("expected error on trailing bytes past pass-1 length")
+	}
+
+	// Verify truncated stream fails on finish().
+	wTrunc := &sliceChunkWriter{
+		descs:   descs,
+		missing: missing,
+		queued:  make(map[string]bool),
+		hasher:  sha256.New(),
+		onMissing: func(_ api.ChunkDesc, raw []byte) error {
+			releaseChunkBuf(raw)
+			return nil
+		},
+	}
+	defer wTrunc.cleanup()
+	if _, err := wTrunc.Write(stream[:len(stream)-1]); err != nil {
+		t.Fatalf("Write truncated: %v", err)
+	}
+	if err := wTrunc.finish(); err == nil {
+		t.Fatal("expected error on truncated stream")
+	}
+
+	// Verify mutated present chunk fails hash check.
+	mutated := bytes.Clone(stream)
+	mutated[len(chunks[0])+10] ^= 0xff
+	wMut := &sliceChunkWriter{
+		descs:   descs,
+		missing: missing,
+		queued:  make(map[string]bool),
+		hasher:  sha256.New(),
+		onMissing: func(_ api.ChunkDesc, raw []byte) error {
+			releaseChunkBuf(raw)
+			return nil
+		},
+	}
+	defer wMut.cleanup()
+	if _, err := wMut.Write(mutated); err == nil {
+		t.Fatal("expected error on mutated chunk between passes")
+	}
+}
+
+func TestUploadSimpleBuffersSmallNarAcrossRetry(t *testing.T) {
+	dir := t.TempDir()
+	sample := filepath.Join(dir, "sample")
+	if err := os.WriteFile(sample, []byte("small native nar"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var want bytes.Buffer
+	if err := nix.DumpPath(context.Background(), &want, sample); err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256(want.Bytes())
+	wantHash := hex.EncodeToString(wantSum[:])
+
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		body, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(500)
+			return
+		}
+		if !bytes.Equal(body, want.Bytes()) {
+			t.Errorf("attempt %d: NAR payload mismatch", attempts)
+		}
+		if attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"kind":"uploaded"}`)
+	}))
+	defer server.Close()
+
+	p := Pusher{Client: api.New(server.URL, "token"), Cache: "test"}
+	var sentEvents []int64
+	_, err := p.uploadOne(
+		context.Background(),
+		nix.PathInfo{
+			Path:    sample,
+			NarHash: "sha256:" + wantHash,
+			NarSize: int64(want.Len()),
+		},
+		func(n int64) { sentEvents = append(sentEvents, n) },
+	)
+	if err != nil {
+		t.Fatalf("uploadOne: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+	// First attempt should not emit a redundant leading 0, retry should reset to 0.
+	if len(sentEvents) == 0 || sentEvents[0] == 0 {
+		t.Fatalf("unexpected sent events: %v", sentEvents)
+	}
+}

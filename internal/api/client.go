@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,8 @@ func New(endpoint, token string) *Client {
 	// worker past the second pays a fresh TLS handshake per request.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 16
+	transport.WriteBufferSize = 128 * 1024
+	transport.ReadBufferSize = 128 * 1024
 	return &Client{
 		endpoint: strings.TrimRight(endpoint, "/"),
 		token:    token,
@@ -116,7 +119,7 @@ func (c *Client) do(req *http.Request) (*http.Response, int, error) {
 				return nil, attempt, err
 			}
 		}
-		if attempt > 1 && req.GetBody != nil {
+		if (attempt > 1 || (attempt == 1 && hasLazyBody(req))) && req.GetBody != nil {
 			body, err := req.GetBody()
 			if err != nil {
 				if upload {
@@ -189,6 +192,19 @@ type replayKey struct{}
 // construction (content-addressed uploads, read-only batch queries).
 func withReplay(ctx context.Context) context.Context {
 	return context.WithValue(ctx, replayKey{}, true)
+}
+
+type lazyBodyKey struct{}
+
+// withLazyBody defers opening req.GetBody on attempt 1 until uploadGate admits
+// the request, preventing queued uploads from starting NAR dumps early.
+func withLazyBody(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lazyBodyKey{}, true)
+}
+
+func hasLazyBody(req *http.Request) bool {
+	v, _ := req.Context().Value(lazyBodyKey{}).(bool)
+	return v
 }
 
 // canReplay reports whether a request may be sent more than once: idempotent
@@ -434,13 +450,8 @@ func (c *Client) UploadPath(
 	if err != nil {
 		return nil, err
 	}
-	body, err := nar()
+	req, err := c.newRequest(withLazyBody(ctx), http.MethodPut, "/_api/v1/upload-path", nil)
 	if err != nil {
-		return nil, err
-	}
-	req, err := c.newRequest(ctx, http.MethodPut, "/_api/v1/upload-path", body)
-	if err != nil {
-		_ = body.Close()
 		return nil, err
 	}
 	req.GetBody = nar
@@ -895,25 +906,81 @@ type ReferenceStatus struct {
 	Unverified []string `json:"unverified"`
 }
 
+const (
+	checkReferencesBatch       = 100
+	checkReferencesConcurrency = 4
+)
+
 func (c *Client) CheckReferences(
 	ctx context.Context,
 	cache string,
 	hashes []string,
 ) (*ReferenceStatus, error) {
 	result := &ReferenceStatus{}
+	endpoint := "/_api/v1/cache-integrity/" + url.PathEscape(cache) + "/check"
 	for round := 0; len(hashes) > 0; round++ {
-		var deferred []string
-		for start := 0; start < len(hashes); start += 100 {
-			var page ReferenceStatus
+		numBatches := (len(hashes) + checkReferencesBatch - 1) / checkReferencesBatch
+		pages := make([]ReferenceStatus, numBatches)
+
+		if numBatches == 1 {
 			if err := c.doJSON(
 				withReplay(ctx),
 				http.MethodPost,
-				"/_api/v1/cache-integrity/"+url.PathEscape(cache)+"/check",
-				map[string]any{"hashes": hashes[start:min(start+100, len(hashes))]},
-				&page,
+				endpoint,
+				map[string]any{"hashes": hashes},
+				&pages[0],
 			); err != nil {
 				return nil, err
 			}
+		} else {
+			bctx, cancel := context.WithCancel(ctx)
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			var firstErr error
+			sem := make(chan struct{}, checkReferencesConcurrency)
+
+		batchLoop:
+			for bi := range numBatches {
+				start := bi * checkReferencesBatch
+				batch := hashes[start:min(start+checkReferencesBatch, len(hashes))]
+				select {
+				case sem <- struct{}{}:
+				case <-bctx.Done():
+					break batchLoop
+				}
+				wg.Go(func() {
+					defer func() { <-sem }()
+					var page ReferenceStatus
+					if err := c.doJSON(
+						withReplay(bctx),
+						http.MethodPost,
+						endpoint,
+						map[string]any{"hashes": batch},
+						&page,
+					); err != nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = err
+							cancel()
+						}
+						mu.Unlock()
+						return
+					}
+					pages[bi] = page
+				})
+			}
+			wg.Wait()
+			cancel()
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+
+		var deferred []string
+		for _, page := range pages {
 			result.Missing = append(result.Missing, page.Missing...)
 			deferred = append(deferred, page.Unverified...)
 		}

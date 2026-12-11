@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,11 +32,57 @@ const chunkedThreshold = 64 * 1024 * 1024
 // 64–100 MiB range as a regular upload, as they did before the cutoff changed.
 const rawUploadLimit = 100 * 1024 * 1024
 
+// Small NARs on the simple path are dumped once into a pooled memory buffer
+// rather than streamed over an io.Pipe + goroutine, avoiding pipe overhead
+// and making 5xx retries free.
+const smallNarBufferLimit = 4 * 1024 * 1024
+
 // Shared compress+PUT budget across every path in a push. Chunker buffers
 // are per path; owned upload chunks (≤16 MiB each) use these four slots.
 const chunkUploadJobs = 4
 
-var uploadSlots = make(chan struct{}, chunkUploadJobs)
+// Concurrent SHA-256 workers for overlapping Pass-1 hashing with FastCDC.
+const chunkHashJobs = 4
+
+// Upper cap for slices returned to chunkBufPool so an unusually incompressible
+// chunk cannot pin an oversized allocation in the pool.
+const maxPooledChunkCap = chunker.MaxChunk + 1<<20
+
+var (
+	uploadSlots = make(chan struct{}, chunkUploadJobs)
+
+	chunkBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, chunker.MaxChunk)
+			return &b
+		},
+	}
+
+	smallNarBufPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+)
+
+func acquireChunkBuf(n int) []byte {
+	bp := chunkBufPool.Get().(*[]byte)
+	b := *bp
+	if cap(b) < n {
+		b = make([]byte, n)
+	} else {
+		b = b[:n]
+	}
+	return b
+}
+
+func releaseChunkBuf(b []byte) {
+	if b == nil || cap(b) > maxPooledChunkCap {
+		return
+	}
+	b = b[:0]
+	chunkBufPool.Put(&b)
+}
 
 // Process-wide encoders: a per-path encoder would multiply their states
 // (and memory) by the number of paths in flight. Existing large uploads keep
@@ -149,7 +197,7 @@ func (p *Pusher) Push(ctx context.Context, paths []string) error {
 	// evaluated outPaths, and checks that `nix flake check` skipped as
 	// foreign-platform were never built locally — but they do fail the exit
 	// code unless SkipInvalid says they are expected.
-	paths, invalid, err := nix.SplitValid(ctx, paths)
+	infos, invalid, err := nix.ResolveValidPathInfos(ctx, paths, !p.NoClosure)
 	if err != nil {
 		return err
 	}
@@ -164,7 +212,7 @@ func (p *Pusher) Push(ctx context.Context, paths []string) error {
 			fmt.Fprintf(p.errw(), "%s: skipping %s: not valid in the local store\n", level, m)
 		}
 	}
-	if len(paths) == 0 {
+	if len(infos) == 0 {
 		if invalidErr != nil {
 			return invalidErr
 		}
@@ -180,14 +228,8 @@ func (p *Pusher) Push(ctx context.Context, paths []string) error {
 		progress = &textProgress{out: p.Out, err: p.errw()}
 	}
 	progress.Start(p.Cache)
-	progress.Stage("Resolving closure")
-	defer progress.Stop()
-
-	infos, err := p.pathInfos(ctx, paths)
-	if err != nil {
-		return err
-	}
 	progress.Stage("Checking cache")
+	defer progress.Stop()
 
 	hashes := make([]string, len(infos))
 	byHash := make(map[string]nix.PathInfo, len(infos))
@@ -214,6 +256,12 @@ func (p *Pusher) Push(ctx context.Context, paths []string) error {
 	if len(uploadInfos) == 0 {
 		return invalidErr
 	}
+
+	// Largest-first (LPT) scheduling starts big NARs immediately so they do
+	// not sit at the tail stranding the remaining upload workers.
+	slices.SortFunc(uploadInfos, func(a, b nix.PathInfo) int {
+		return cmp.Compare(b.NarSize, a.NarSize)
+	})
 
 	jobs := max(p.Jobs, 1)
 	queue := make(chan nix.PathInfo)
@@ -274,13 +322,6 @@ feed:
 
 func (p *Pusher) errw() io.Writer { return cmp.Or(p.Err, p.Out) }
 
-func (p *Pusher) pathInfos(ctx context.Context, paths []string) ([]nix.PathInfo, error) {
-	if p.NoClosure {
-		return nix.PathInfoFor(ctx, paths)
-	}
-	return nix.ClosurePathInfo(ctx, paths)
-}
-
 // uploadOne uploads a single path, reporting absolute NAR bytes sent through
 // sent as the transfer advances.
 func (p *Pusher) uploadOne(
@@ -331,21 +372,62 @@ func (p *Pusher) narInfo(info nix.PathInfo) *api.NarInfo {
 	return narInfo
 }
 
-// uploadSimple streams the raw NAR; the server compresses. The body factory
-// re-dumps the path per call (store paths are immutable, so every dump yields
-// identical bytes), making the stream replayable for the transport-level 5xx
-// retry in api.Client. Each replay restarts the sent count from zero.
+// uploadSimple uploads the raw NAR; the server compresses. Small NARs are
+// dumped once into a pooled memory buffer on first admission so transport
+// retries are free and avoid per-path pipe/goroutine overhead. Larger NARs
+// stream through an io.Pipe and re-dump on retry. Each replay restarts the
+// sent count from zero.
 func (p *Pusher) uploadSimple(
 	ctx context.Context,
 	info nix.PathInfo,
 	sent func(int64),
 ) (*api.UploadResult, error) {
+	if info.NarSize >= 0 && info.NarSize <= smallNarBufferLimit {
+		buf := smallNarBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		defer func() {
+			if buf.Cap() <= smallNarBufferLimit+64*1024 {
+				buf.Reset()
+				smallNarBufPool.Put(buf)
+			}
+		}()
+		var dumped bool
+		var attempt int
+		result, err := p.Client.UploadPath(ctx, p.narInfo(info), func() (io.ReadCloser, error) {
+			if !dumped {
+				if info.NarSize > 0 && buf.Cap() < int(info.NarSize) {
+					buf.Grow(int(info.NarSize))
+				}
+				if err := nix.DumpPath(ctx, buf, info.Path); err != nil {
+					return nil, err
+				}
+				dumped = true
+			}
+			if attempt > 0 {
+				sent(0)
+			}
+			attempt++
+			return &countingReader{
+				ReadCloser: io.NopCloser(bytes.NewReader(buf.Bytes())),
+				sent:       sent,
+			}, nil
+		}, info.NarSize)
+		if err != nil {
+			return nil, fmt.Errorf("upload: %w", err)
+		}
+		return result, nil
+	}
+
+	var attempt int
 	result, err := p.Client.UploadPath(ctx, p.narInfo(info), func() (io.ReadCloser, error) {
 		pr, pw := io.Pipe()
 		go func() {
 			pw.CloseWithError(nix.DumpPath(ctx, pw, info.Path))
 		}()
-		sent(0)
+		if attempt > 0 {
+			sent(0)
+		}
+		attempt++
 		return &countingReader{ReadCloser: pr, sent: sent}, nil
 	}, info.NarSize)
 	if err != nil {
@@ -364,18 +446,11 @@ func (p *Pusher) uploadChunked(
 	info nix.PathInfo,
 	sent func(int64),
 ) (*api.UploadResult, error) {
-	// Pass 1: boundaries and hashes only. Store paths are immutable, so the
-	// second dump below yields identical bytes; the hash check in pass 2
-	// guards the assumption.
-	var descs []api.ChunkDesc
-	if err := p.eachChunk(ctx, info.Path, func(chunk []byte) error {
-		sum := sha256.Sum256(chunk)
-		descs = append(
-			descs,
-			api.ChunkDesc{Hash: hex.EncodeToString(sum[:]), Size: int64(len(chunk))},
-		)
-		return nil
-	}); err != nil {
+	// Pass 1: boundaries and hashes only, overlapping SHA-256 across a small
+	// worker pool while FastCDC cuts the stream. Store paths are immutable, so
+	// pass 2 slices the exact recorded sizes and verifies every chunk hash.
+	descs, err := p.hashChunks(ctx, info.Path)
+	if err != nil {
 		return nil, err
 	}
 
@@ -439,9 +514,52 @@ func (p *Pusher) uploadChunked(
 	}
 }
 
-// uploadMissingChunks re-dumps the NAR and uploads each chunk in the missing
-// set, zstd-compressed as a single frame. sent receives base plus the raw
-// bytes of every chunk the server has accepted so far.
+// hashChunks runs Pass 1: FastCDC cutting overlapped with bounded parallel
+// SHA-256 hashing over pooled chunk buffers.
+func (p *Pusher) hashChunks(ctx context.Context, path string) ([]api.ChunkDesc, error) {
+	var descs []api.ChunkDesc
+	hashes := make(map[int]string)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, chunkHashJobs)
+
+	err := p.eachChunk(ctx, path, func(chunk []byte) error {
+		idx := len(descs)
+		descs = append(descs, api.ChunkDesc{Size: int64(len(chunk))})
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		buf := acquireChunkBuf(len(chunk))
+		copy(buf, chunk)
+		wg.Go(func() {
+			defer func() {
+				releaseChunkBuf(buf)
+				<-sem
+			}()
+			sum := sha256.Sum256(buf)
+			h := hex.EncodeToString(sum[:])
+			mu.Lock()
+			hashes[idx] = h
+			mu.Unlock()
+		})
+		return nil
+	})
+	wg.Wait()
+	if err != nil {
+		return nil, err
+	}
+	for i := range descs {
+		descs[i].Hash = hashes[i]
+	}
+	return descs, nil
+}
+
+// uploadMissingChunks re-dumps the NAR using the exact chunk boundaries from
+// pass 1 (skipping FastCDC), verifies every chunk hash, and uploads each chunk
+// in the missing set zstd-compressed as a single frame. sent receives base
+// plus the raw bytes of every chunk the server has accepted so far.
 func (p *Pusher) uploadMissingChunks(
 	ctx context.Context,
 	info nix.PathInfo,
@@ -462,10 +580,8 @@ func (p *Pusher) uploadMissingChunks(
 		return err
 	}
 
-	// Compression and PUTs fan out across chunks (bounded, so at most
-	// chunkUploadJobs raw chunks are held in memory); the dump/cut/hash pass
-	// stays sequential. Content-addressed PUTs are idempotent, and the
-	// complete call is only sent after every upload lands.
+	// Compression and PUTs fan out across chunks (bounded by uploadSlots);
+	// already-present chunks are hash-verified in place without buffering.
 	uctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	sem := uploadSlots
@@ -481,51 +597,48 @@ func (p *Pusher) uploadMissingChunks(
 		mu.Unlock()
 	}
 
-	idx := 0
 	uploaded := base
 	queued := make(map[string]bool, len(missing))
 	proofs := make(map[string]string, len(missing))
-	err = p.eachChunk(uctx, info.Path, func(chunk []byte) error {
-		if idx >= len(descs) {
-			return errors.New("store path changed between passes")
-		}
-		desc := descs[idx]
-		idx++
-		sum := sha256.Sum256(chunk)
-		if hex.EncodeToString(sum[:]) != desc.Hash {
-			return errors.New("store path changed between passes")
-		}
-		if !missing[desc.Hash] || queued[desc.Hash] {
-			return nil
-		}
-		queued[desc.Hash] = true
-		// The chunker reuses its buffer across cuts; copy before handing off.
-		select {
-		case sem <- struct{}{}:
-		case <-uctx.Done():
-			return context.Cause(uctx)
-		}
-		owned := bytes.Clone(chunk)
-		wg.Go(func() {
-			defer func() { <-sem }()
-			proof, err := p.Client.UploadChunk(
-				uctx,
-				p.Cache,
-				desc.Hash,
-				enc.EncodeAll(owned, nil),
-			)
-			if err != nil {
-				fail(fmt.Errorf("uploading chunk %s: %w", desc.Hash[:12], err))
-				return
+
+	w := &sliceChunkWriter{
+		descs:   descs,
+		missing: missing,
+		queued:  queued,
+		hasher:  sha256.New(),
+		onMissing: func(desc api.ChunkDesc, raw []byte) error {
+			select {
+			case sem <- struct{}{}:
+			case <-uctx.Done():
+				releaseChunkBuf(raw)
+				return context.Cause(uctx)
 			}
-			mu.Lock()
-			proofs[desc.Hash] = proof
-			uploaded += desc.Size
-			sent(uploaded)
-			mu.Unlock()
-		})
-		return nil
-	})
+			wg.Go(func() {
+				defer func() { <-sem }()
+				dst := acquireChunkBuf(0)
+				compressed := enc.EncodeAll(raw, dst[:0])
+				// Release the raw chunk buffer before the network PUT so peak
+				// memory only holds compressed bytes while waiting on I/O.
+				releaseChunkBuf(raw)
+				defer releaseChunkBuf(compressed)
+
+				proof, err := p.Client.UploadChunk(uctx, p.Cache, desc.Hash, compressed)
+				if err != nil {
+					fail(fmt.Errorf("uploading chunk %s: %w", desc.Hash[:12], err))
+					return
+				}
+				mu.Lock()
+				proofs[desc.Hash] = proof
+				uploaded += desc.Size
+				sent(uploaded)
+				mu.Unlock()
+			})
+			return nil
+		},
+	}
+	defer w.cleanup()
+
+	err = nix.DumpPath(uctx, w, info.Path)
 	wg.Wait()
 	mu.Lock()
 	defer mu.Unlock()
@@ -535,8 +648,8 @@ func (p *Pusher) uploadMissingChunks(
 	if err != nil {
 		return err
 	}
-	if idx != len(descs) {
-		return errors.New("store path changed between passes")
+	if err := w.finish(); err != nil {
+		return err
 	}
 	for i := range descs {
 		if proof, ok := proofs[descs[i].Hash]; ok {
@@ -544,6 +657,92 @@ func (p *Pusher) uploadMissingChunks(
 		}
 	}
 	return nil
+}
+
+// sliceChunkWriter partitions a NAR stream directly along Pass-1 chunk sizes
+// without re-running FastCDC. Present chunks are verified in-place via hasher;
+// missing chunks are gathered directly into a pooled buffer and handed off to
+// onMissing without an extra copy.
+type sliceChunkWriter struct {
+	descs     []api.ChunkDesc
+	missing   map[string]bool
+	queued    map[string]bool
+	hasher    hash.Hash
+	onMissing func(desc api.ChunkDesc, raw []byte) error
+
+	idx    int
+	pos    int64
+	curBuf []byte
+	sumBuf [sha256.Size]byte
+}
+
+func (w *sliceChunkWriter) Write(p []byte) (int, error) {
+	total := len(p)
+	for len(p) > 0 {
+		if w.idx >= len(w.descs) {
+			return 0, errors.New("store path changed between passes")
+		}
+		desc := w.descs[w.idx]
+		if w.pos == 0 {
+			if w.missing[desc.Hash] && !w.queued[desc.Hash] {
+				w.curBuf = acquireChunkBuf(int(desc.Size))
+			} else {
+				w.hasher.Reset()
+			}
+		}
+
+		need := desc.Size - w.pos
+		take := min(int64(len(p)), need)
+		if w.curBuf != nil {
+			copy(w.curBuf[w.pos:w.pos+take], p[:take])
+		} else {
+			_, _ = w.hasher.Write(p[:take])
+		}
+		w.pos += take
+		p = p[take:]
+
+		if w.pos < desc.Size {
+			continue
+		}
+
+		var hexHash string
+		if w.curBuf != nil {
+			sum := sha256.Sum256(w.curBuf)
+			hexHash = hex.EncodeToString(sum[:])
+		} else {
+			sum := w.hasher.Sum(w.sumBuf[:0])
+			hexHash = hex.EncodeToString(sum)
+		}
+		if hexHash != desc.Hash {
+			return 0, errors.New("store path changed between passes")
+		}
+
+		w.idx++
+		w.pos = 0
+		if w.curBuf != nil {
+			w.queued[desc.Hash] = true
+			buf := w.curBuf
+			w.curBuf = nil
+			if err := w.onMissing(desc, buf); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return total, nil
+}
+
+func (w *sliceChunkWriter) finish() error {
+	if w.idx != len(w.descs) || w.pos != 0 {
+		return errors.New("store path changed between passes")
+	}
+	return nil
+}
+
+func (w *sliceChunkWriter) cleanup() {
+	if w.curBuf != nil {
+		releaseChunkBuf(w.curBuf)
+		w.curBuf = nil
+	}
 }
 
 // progressGranularity spaces countingReader reports: the transport reads in
@@ -569,9 +768,10 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// eachChunk streams the NAR dump through the FastCDC cutter.
+// eachChunk streams the NAR dump through a pooled FastCDC cutter.
 func (p *Pusher) eachChunk(ctx context.Context, path string, emit func([]byte) error) error {
-	cutter := chunker.New()
+	cutter := chunker.Acquire()
+	defer chunker.Release(cutter)
 	w := &chunkWriter{cutter: cutter, emit: emit}
 	if err := nix.DumpPath(ctx, w, path); err != nil {
 		return err

@@ -455,3 +455,62 @@ func TestDeferredRetriesRespectBatchLimit(t *testing.T) {
 		t.Fatalf("expected 3 initial + 3 retry requests, got %v", sizes)
 	}
 }
+
+func TestUploadPathDefersBodyUntilAdmitted(t *testing.T) {
+	c := New("https://cache.test", "tok")
+	// Pause the upload gate for a long cooldown, then cancel the upload context
+	// before admission is possible: nar() must never be invoked.
+	c.uploads.backoff(time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	opened := 0
+	_, err := c.UploadPath(ctx, &NarInfo{Cache: "test"}, func() (io.ReadCloser, error) {
+		opened++
+		return http.NoBody, nil
+	}, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if opened != 0 {
+		t.Fatalf("nar() opened %d times before uploadGate admission, want 0", opened)
+	}
+}
+
+func TestCheckReferencesParallelBatchesPreserveOrder(t *testing.T) {
+	hashes := make([]string, 350)
+	for i := range hashes {
+		hashes[i] = fmt.Sprintf("%032d", i)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Hashes []string `json:"hashes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		var res ReferenceStatus
+		for _, h := range body.Hashes {
+			if strings.HasSuffix(h, "0") {
+				res.Missing = append(res.Missing, h)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+	defer server.Close()
+
+	got, err := New(server.URL, "tok").CheckReferences(t.Context(), "test", hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, h := range hashes {
+		if strings.HasSuffix(h, "0") {
+			want = append(want, h)
+		}
+	}
+	if !slices.Equal(got.Missing, want) {
+		t.Fatalf("missing order mismatch: got %d items, want %d", len(got.Missing), len(want))
+	}
+}
