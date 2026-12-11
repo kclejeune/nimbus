@@ -90,3 +90,28 @@ func TestParseRawPathInfosBothShapesAndNull(t *testing.T) {
 		t.Fatalf("unexpected map parse entries: %+v", raws)
 	}
 }
+
+func TestBatchPathArgsBoundsArgvBytes(t *testing.T) {
+	paths := make([]string, 2048)
+	for i := range paths {
+		paths[i] = "/nix/store/" + strings.Repeat("a", 32) + "-" + strings.Repeat("x", 120)
+	}
+	batches := batchPathArgs(paths)
+	if len(batches) < 2 {
+		t.Fatalf("expected byte-bounded split for 2048 long paths, got %d batch(es)", len(batches))
+	}
+	total := 0
+	for bi, batch := range batches {
+		bytes := 0
+		for _, p := range batch {
+			bytes += len(p) + 16
+		}
+		if bytes > nixArgMaxBytes {
+			t.Fatalf("batch %d exceeded nixArgMaxBytes (%d > %d)", bi, bytes, nixArgMaxBytes)
+		}
+		total += len(batch)
+	}
+	if total != len(paths) {
+		t.Fatalf("lost paths across batches: got %d, want %d", total, len(paths))
+	}
+}

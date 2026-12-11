@@ -25,6 +25,9 @@ func Batches[T any](
 		if err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return []T{res}, nil
 	}
 

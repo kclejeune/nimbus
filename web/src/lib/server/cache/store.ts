@@ -231,15 +231,17 @@ export function proxyNarinfoUrl(
 	return url;
 }
 
-/** Map a NAR URL's trailing extension to its canonical codec name, or
- * undefined for a bare `.nar` (or unknown alias). Keeping a closed set of 4
- * codec suffixes prevents cache-key busting while keeping multi-codec NARs
- * (e.g. `.nar.zst` vs `.nar.gz`) distinct in both edge cache and D1 lookup. */
+/** Map a NAR URL's trailing extension to its canonical codec name (`'none'`
+ * for a bare `.nar`, undefined for an unknown alias). Keeping a closed set of
+ * 5 canonical suffixes prevents cache-key busting while keeping multi-codec
+ * NARs (`.nar`, `.nar.zst`, `.nar.gz`, `.nar.xz`, `.nar.br`) distinct in both
+ * edge cache and D1 lookup. */
 export function narExtensionCompression(filename: string): string | undefined {
 	if (filename.endsWith('.zst') || filename.endsWith('.zstd')) return 'zstd';
 	if (filename.endsWith('.gz') || filename.endsWith('.gzip')) return 'gzip';
 	if (filename.endsWith('.xz')) return 'xz';
 	if (filename.endsWith('.br')) return 'brotli';
+	if (filename.endsWith('.nar')) return 'none';
 	return undefined;
 }
 

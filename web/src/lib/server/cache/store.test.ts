@@ -57,23 +57,29 @@ describe('store hardening', () => {
 		sqlite.exec(`
 			INSERT INTO cache (id, name, keypair, is_public, compression, created_at) VALUES
 				(1, 'gz-pub', '', 1, 'gzip', datetime('now')),
-				(2, 'zst-pub', '', 1, 'zstd', datetime('now'));
+				(2, 'zst-pub', '', 1, 'zstd', datetime('now')),
+				(3, 'raw-pub', '', 1, 'none', datetime('now'));
 			INSERT INTO nar (id, state, nar_hash, nar_size, compression, num_chunks, created_at) VALUES
-				(1, 'V', 'sha256:${hash}', 100, 'gzip', 1, datetime('now')),
-				(2, 'V', 'sha256:${hash}', 100, 'zstd', 1, datetime('now'));
+				(1, 'V', 'sha256:${hash}', 100, 'gz', 1, datetime('now')),
+				(2, 'V', 'sha256:${hash}', 100, 'zstd', 1, datetime('now')),
+				(3, 'V', 'sha256:${hash}', 100, 'none', 1, datetime('now'));
 			INSERT INTO chunk (id, state, chunk_hash, chunk_size, compression, remote_file, remote_file_id, file_hash, file_size, created_at) VALUES
-				(1, 'V', 'sha256:${hash}', 100, 'gzip', '{"bucket":"cache","key":"nar/gz-key"}', 'nar/gz-key', 'f1', 4, datetime('now')),
-				(2, 'V', 'sha256:${hash}', 100, 'zstd', '{"bucket":"cache","key":"nar/zst-key"}', 'nar/zst-key', 'f2', 4, datetime('now'));
+				(1, 'V', 'sha256:${hash}', 100, 'gz', '{"bucket":"cache","key":"nar/gz-key"}', 'nar/gz-key', 'f1', 4, datetime('now')),
+				(2, 'V', 'sha256:${hash}', 100, 'zstd', '{"bucket":"cache","key":"nar/zst-key"}', 'nar/zst-key', 'f2', 4, datetime('now')),
+				(3, 'V', 'sha256:${hash}', 100, 'none', '{"bucket":"cache","key":"nar/raw-key"}', 'nar/raw-key', 'f3', 4, datetime('now'));
 			INSERT INTO chunkref (nar_id, seq, chunk_id, chunk_hash, compression) VALUES
-				(1, 0, 1, 'sha256:${hash}', 'gzip'),
-				(2, 0, 2, 'sha256:${hash}', 'zstd');
+				(1, 0, 1, 'sha256:${hash}', 'gz'),
+				(2, 0, 2, 'sha256:${hash}', 'zstd'),
+				(3, 0, 3, 'sha256:${hash}', 'none');
 			INSERT INTO object (cache_id, store_path_hash, store_path, nar_id, created_at) VALUES
 				(1, '${'a'.repeat(32)}', '/nix/store/${'a'.repeat(32)}-x', 1, datetime('now')),
-				(2, '${'a'.repeat(32)}', '/nix/store/${'a'.repeat(32)}-x', 2, datetime('now'));
+				(2, '${'a'.repeat(32)}', '/nix/store/${'a'.repeat(32)}-x', 2, datetime('now')),
+				(3, '${'a'.repeat(32)}', '/nix/store/${'a'.repeat(32)}-x', 3, datetime('now'));
 		`);
 		const r2 = new Map<string, Uint8Array>([
 			['nar/gz-key', new Uint8Array([0x1f, 0x8b, 0x08, 0x00])],
-			['nar/zst-key', new Uint8Array([0x28, 0xb5, 0x2f, 0xfd])]
+			['nar/zst-key', new Uint8Array([0x28, 0xb5, 0x2f, 0xfd])],
+			['nar/raw-key', new Uint8Array([0x0d, 0x00, 0x00, 0x00])]
 		]);
 		const env = {
 			ATTIC_DB: db,
@@ -93,6 +99,10 @@ describe('store hardening', () => {
 		const gzRes = await serveStore(new Request(`https://cache.test/_nar_v2/${hash}.nar.gz`), env);
 		expect(gzRes.status).toBe(200);
 		expect(new Uint8Array(await gzRes.arrayBuffer())).toEqual(r2.get('nar/gz-key'));
+
+		const rawRes = await serveStore(new Request(`https://cache.test/_nar_v2/${hash}.nar`), env);
+		expect(rawRes.status).toBe(200);
+		expect(new Uint8Array(await rawRes.arrayBuffer())).toEqual(r2.get('nar/raw-key'));
 	});
 	it('charges cold reads to the client the gateway stamped, before touching D1', async () => {
 		const prepare = vi.fn();

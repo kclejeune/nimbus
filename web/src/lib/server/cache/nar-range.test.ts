@@ -41,7 +41,8 @@ it('maps a cross-chunk compressed byte range without reading preceding or follow
 		env,
 		ctx,
 		'hash',
-		7
+		7,
+		'zstd'
 	))!;
 	expect(response.status).toBe(206);
 	expect(response.headers.get('Content-Range')).toBe(
@@ -57,7 +58,7 @@ it('maps a cross-chunk compressed byte range without reading preceding or follow
 		['1', { range: { offset: chunkSize - 3, length: 3 } }],
 		['2', { range: { offset: 0, length: 4 } }]
 	]);
-	expect(loadManifest).toHaveBeenCalledWith(env, ctx, 'hash', 7);
+	expect(loadManifest).toHaveBeenCalledWith(env, ctx, 'hash', 7, 'zstd');
 	expect(chargeBackendRead).toHaveBeenCalledOnce();
 });
 it.each([`bytes=${size - 7}-`, 'bytes=-7', `bytes=${size - 7}-${size + 100}`])(

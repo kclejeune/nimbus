@@ -82,6 +82,7 @@ import { extractPublicKey } from '../attic/signing';
 import {
 	keyedNarinfoUrl,
 	proxyNarinfoUrl,
+	narExtensionCompression,
 	narStoreUrl,
 	PERSIST_CACHE_HEADER,
 	PERSIST_UPSTREAM_HEADER,
@@ -523,7 +524,8 @@ async function forwardNar(
 			env,
 			ctx,
 			filename.split('.')[0],
-			holder.is_public === 1 ? undefined : holder.id
+			holder.is_public === 1 ? undefined : holder.id,
+			narExtensionCompression(filename)
 		)) ?? forwardToStore(new Request(narStoreUrl(request, holder, filename), request), env, ctx)
 	);
 }

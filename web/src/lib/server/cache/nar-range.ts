@@ -16,13 +16,14 @@ export async function serveLargeNarRange(
 	env: App.Platform['env'],
 	ctx: ExecutionContext | undefined,
 	hash: string,
-	cacheId?: number
+	cacheId?: number,
+	compression?: string
 ): Promise<Response | undefined> {
 	if (request.method !== 'GET' || request.headers.has('If-Range')) return;
 	const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('Range') ?? '');
 	// Unsupported/malformed ranges are ignored, as on the normal full path.
 	if (!range || (!range[1] && !range[2])) return;
-	const found = await loadManifest(env, ctx, hash, cacheId);
+	const found = await loadManifest(env, ctx, hash, cacheId, compression);
 	if (!found) return;
 	const { nar, chunks } = found;
 	if (!chunks.length || chunks.some((c) => c.file_size === null)) return;

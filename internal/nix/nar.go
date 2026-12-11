@@ -15,13 +15,15 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
 	narIOBufSize = 256 * 1024
 	// Match Nix's maximum directory recursion depth when dumping a NAR.
-	maxNarDepth    = 64
-	caseHackSuffix = "~nix~case~hack~"
+	maxNarDepth        = 64
+	caseHackSuffix     = "~nix~case~hack~"
+	caseHackProbeLimit = 5 * time.Second
 )
 
 var (
@@ -39,27 +41,45 @@ var (
 
 	// Lazily query Nix's effective use-case-hack setting at most once per
 	// process, and only if a directory actually contains a case-hacked entry.
-	nixUseCaseHack = sync.OnceValue(detectNixUseCaseHack)
+	caseHackProbeOnce sync.Once
+	caseHackProbeDone = make(chan struct{})
+	caseHackProbeVal  bool
 )
 
-func detectNixUseCaseHack() bool {
-	out, err := exec.Command(
-		"nix",
-		"--extra-experimental-features",
-		"nix-command",
-		"config",
-		"show",
-		"use-case-hack",
-	).Output()
-	if err == nil {
-		switch strings.TrimSpace(string(out)) {
-		case "true":
-			return true
-		case "false":
-			return false
-		}
+func detectNixUseCaseHack(ctx context.Context) (bool, error) {
+	caseHackProbeOnce.Do(func() {
+		go func() {
+			defer close(caseHackProbeDone)
+			probeCtx, cancel := context.WithTimeout(context.Background(), caseHackProbeLimit)
+			defer cancel()
+			out, err := exec.CommandContext(
+				probeCtx,
+				"nix",
+				"--extra-experimental-features",
+				"nix-command",
+				"config",
+				"show",
+				"use-case-hack",
+			).Output()
+			if err == nil {
+				switch strings.TrimSpace(string(out)) {
+				case "true":
+					caseHackProbeVal = true
+					return
+				case "false":
+					caseHackProbeVal = false
+					return
+				}
+			}
+			caseHackProbeVal = runtime.GOOS == "darwin"
+		}()
+	})
+	select {
+	case <-caseHackProbeDone:
+		return caseHackProbeVal, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
 	}
-	return runtime.GOOS == "darwin"
 }
 
 var (
@@ -145,11 +165,11 @@ type narWriter struct {
 	useCaseHackOverride *bool
 }
 
-func (nw *narWriter) useCaseHack() bool {
+func (nw *narWriter) useCaseHack() (bool, error) {
 	if nw.useCaseHackOverride != nil {
-		return *nw.useCaseHackOverride
+		return *nw.useCaseHackOverride, nil
 	}
-	return nixUseCaseHack()
+	return detectNixUseCaseHack(nw.ctx)
 }
 
 func (nw *narWriter) writeRaw(b []byte) error {
@@ -383,7 +403,14 @@ func (nw *narWriter) dumpDir(path string, depth int) error {
 	hasCaseHack := slices.ContainsFunc(entries, func(e os.DirEntry) bool {
 		return strings.Contains(e.Name(), caseHackSuffix)
 	})
-	if hasCaseHack && nw.useCaseHack() {
+	useCaseHack := false
+	if hasCaseHack {
+		useCaseHack, err = nw.useCaseHack()
+		if err != nil {
+			return err
+		}
+	}
+	if useCaseHack {
 		unhacked := make([]narDirEntry, len(entries))
 		for i, e := range entries {
 			name, _, _ := strings.Cut(e.Name(), caseHackSuffix)

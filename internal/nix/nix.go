@@ -13,17 +13,41 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
 const StoreDir = "/nix/store"
 
-// Bound argv size for nix / nix-store invocations on large --stdin pushes.
-// Store paths run ~60-100 bytes, so a batch stays near 200 KiB of argv —
-// well under macOS's 1 MiB ARG_MAX — while keeping batches large: each
-// recursive `nix path-info` batch re-walks the closure it shares with the rest.
-const nixArgBatchSize = 2048
+// Bound argv byte size and count for nix / nix-store invocations on large
+// --stdin pushes. Staying within 128 KiB of argv bytes stays safe even under
+// Linux's 256 KiB small-stack ARG_MAX while keeping batches large so recursive
+// `nix path-info` does not repeatedly re-walk shared closures.
+const (
+	nixArgBatchSize = 2048
+	nixArgMaxBytes  = 128 * 1024
+)
+
+// batchPathArgs splits paths into chunks bounded by both nixArgBatchSize and
+// nixArgMaxBytes (counting each argument's length plus NUL terminator + pointer
+// overhead) so execve never fails with E2BIG regardless of path lengths.
+func batchPathArgs(paths []string) [][]string {
+	var batches [][]string
+	start := 0
+	bytes := 0
+	for i, p := range paths {
+		argCost := len(p) + 16
+		if i > start && (i-start >= nixArgBatchSize || bytes+argCost > nixArgMaxBytes) {
+			batches = append(batches, paths[start:i])
+			start = i
+			bytes = 0
+		}
+		bytes += argCost
+	}
+	if start < len(paths) {
+		batches = append(batches, paths[start:])
+	}
+	return batches
+}
 
 // PathInfo is the metadata needed to upload one store path.
 type PathInfo struct {
@@ -61,7 +85,7 @@ func SplitValid(ctx context.Context, paths []string) (valid, invalid []string, e
 		return nil, nil, nil
 	}
 	invalidSet := make(map[string]bool)
-	for batch := range slices.Chunk(paths, nixArgBatchSize) {
+	for _, batch := range batchPathArgs(paths) {
 		args := append([]string{"--check-validity", "--print-invalid"}, batch...)
 		cmd := exec.CommandContext(ctx, "nix-store", args...)
 		out, err := cmd.Output()
@@ -170,12 +194,13 @@ func queryPathInfo(ctx context.Context, paths []string, recursive bool) ([]PathI
 	if len(paths) == 0 {
 		return nil, nil
 	}
-	if len(paths) <= nixArgBatchSize {
-		return queryPathInfoBatch(ctx, paths, recursive)
+	batches := batchPathArgs(paths)
+	if len(batches) == 1 {
+		return queryPathInfoBatch(ctx, batches[0], recursive)
 	}
 	seen := make(map[string]struct{}, len(paths))
 	var merged []PathInfo
-	for batch := range slices.Chunk(paths, nixArgBatchSize) {
+	for _, batch := range batches {
 		infos, err := queryPathInfoBatch(ctx, batch, recursive)
 		if err != nil {
 			return nil, err

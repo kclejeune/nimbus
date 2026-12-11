@@ -538,6 +538,13 @@ func (p *Pusher) uploadChunked(
 			descs,
 		)
 		if err != nil {
+			var response *api.Error
+			if info.NarSize < rawUploadLimit &&
+				errors.As(err, &response) &&
+				response.Status == 405 {
+				sent(0)
+				return p.uploadSimpleRaw(ctx, info, sent)
+			}
 			return nil, fmt.Errorf("assembling NAR from chunks: %w", err)
 		}
 		if result != nil {

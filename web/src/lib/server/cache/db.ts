@@ -399,13 +399,17 @@ export async function findNarWithChunks(
 	);
 	if (results.length === 0) return null;
 	// Prefer a representation matching the extension named by narinfo (when
-	// multiple codecs coexist for the same raw hash), then earliest hash
-	// spelling, then lowest nar id.
+	// multiple codecs coexist for the same raw hash, normalizing legacy short
+	// spellings like gz/br), then earliest hash spelling, then lowest nar id.
+	const canonicalCodec = (c: string) => (c === 'gz' ? 'gzip' : c === 'br' ? 'brotli' : c);
+	const targetCodec = preferredCompression ? canonicalCodec(preferredCompression) : undefined;
 	const rank = new Map(narHashes.map((h, i) => [h, i]));
 	results.sort(
 		(a, b) =>
-			Number(b.nar_compression === preferredCompression) -
-				Number(a.nar_compression === preferredCompression) ||
+			(targetCodec
+				? Number(canonicalCodec(b.nar_compression) === targetCodec) -
+					Number(canonicalCodec(a.nar_compression) === targetCodec)
+				: 0) ||
 			(rank.get(a.nar_hash) ?? Infinity) - (rank.get(b.nar_hash) ?? Infinity) ||
 			a.nar_id - b.nar_id
 	);
