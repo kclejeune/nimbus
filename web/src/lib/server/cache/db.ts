@@ -360,7 +360,8 @@ export async function findObjectWithChunks(
 export async function findNarWithChunks(
 	db: D1Database,
 	narHashes: string[],
-	cacheId?: number
+	cacheId?: number,
+	preferredCompression?: string
 ): Promise<NarWithChunks | null> {
 	const placeholders = narHashes.map((_, i) => `?${i + 1}`).join(', ');
 	// Bind list first so the scope placeholder index falls out of it rather
@@ -397,11 +398,18 @@ export async function findNarWithChunks(
 			.bind(...args)
 	);
 	if (results.length === 0) return null;
-	// Prefer the earliest hash spelling that matched, then the lowest nar id.
+	// Prefer a representation matching the extension named by narinfo (when
+	// multiple codecs coexist for the same raw hash), then earliest hash
+	// spelling, then lowest nar id.
 	const rank = new Map(narHashes.map((h, i) => [h, i]));
 	results.sort(
 		(a, b) =>
-			(rank.get(a.nar_hash) ?? Infinity) - (rank.get(b.nar_hash) ?? Infinity) || a.nar_id - b.nar_id
+			(preferredCompression
+				? (a.nar_compression === preferredCompression ? 0 : 1) -
+					(b.nar_compression === preferredCompression ? 0 : 1)
+				: 0) ||
+			(rank.get(a.nar_hash) ?? Infinity) - (rank.get(b.nar_hash) ?? Infinity) ||
+			a.nar_id - b.nar_id
 	);
 	const chosen = results[0].nar_id;
 	const rows = results.filter((r) => r.nar_id === chosen);

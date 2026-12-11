@@ -28,19 +28,71 @@ describe('store hardening', () => {
 			'DELETE FROM object; DELETE FROM chunkref; DELETE FROM nar; DELETE FROM chunk; DELETE FROM cache'
 		);
 	});
-	it('folds extension and query aliases without sharing private cache scopes', () => {
+	it('folds extension and query aliases without sharing private cache scopes or colliding codecs', () => {
 		const request = new Request('https://cache.test/nar/example.nar?bust=1');
 		const hash = 'a'.repeat(64);
-		const keys = ['.nar', '.nar.zst', '.random.nar.zst'].map(
+		const zstKeys = ['.nar.zst', '.nar.zstd', '.random.nar.zst'].map(
 			(suffix) => narStoreUrl(request, { id: 1, is_public: 1 }, hash + suffix).href
 		);
-		expect(new Set(keys).size).toBe(1);
-		expect(keys[0]).not.toContain('?');
-		expect(new URL(keys[0]).pathname).toBe(`/_nar_v2/${hash}.nar`);
+		expect(new Set(zstKeys).size).toBe(1);
+		expect(zstKeys[0]).not.toContain('?');
+		expect(new URL(zstKeys[0]).pathname).toBe(`/_nar_v2/${hash}.nar.zst`);
+
+		const gzUrl = narStoreUrl(request, { id: 1, is_public: 1 }, hash + '.nar.gz');
+		expect(gzUrl.pathname).toBe(`/_nar_v2/${hash}.nar.gz`);
+		expect(gzUrl.href).not.toBe(zstKeys[0]);
+
+		const bareUrl = narStoreUrl(request, { id: 1, is_public: 1 }, hash + '.nar');
+		expect(bareUrl.pathname).toBe(`/_nar_v2/${hash}.nar`);
+
 		const privateUrl = (id: number) =>
 			narStoreUrl(request, { id, is_public: 0 }, hash + '.nar').href;
 		expect(privateUrl(1)).not.toBe(privateUrl(2));
-		expect(privateUrl(1)).not.toBe(keys[0]);
+		expect(privateUrl(1)).not.toBe(bareUrl.href);
+	});
+
+	it('serves the representation matching the requested codec extension when multiple codecs coexist', async () => {
+		const { db, sqlite } = fixture;
+		const hash = 'd'.repeat(64);
+		sqlite.exec(`
+			INSERT INTO cache (id, name, keypair, is_public, compression, created_at) VALUES
+				(1, 'gz-pub', '', 1, 'gzip', datetime('now')),
+				(2, 'zst-pub', '', 1, 'zstd', datetime('now'));
+			INSERT INTO nar (id, state, nar_hash, nar_size, compression, num_chunks, created_at) VALUES
+				(1, 'V', 'sha256:${hash}', 100, 'gzip', 1, datetime('now')),
+				(2, 'V', 'sha256:${hash}', 100, 'zstd', 1, datetime('now'));
+			INSERT INTO chunk (id, state, chunk_hash, chunk_size, compression, remote_file, remote_file_id, file_hash, file_size, created_at) VALUES
+				(1, 'V', 'sha256:${hash}', 100, 'gzip', '{"bucket":"cache","key":"nar/gz-key"}', 'nar/gz-key', 'f1', 4, datetime('now')),
+				(2, 'V', 'sha256:${hash}', 100, 'zstd', '{"bucket":"cache","key":"nar/zst-key"}', 'nar/zst-key', 'f2', 4, datetime('now'));
+			INSERT INTO chunkref (nar_id, seq, chunk_id, chunk_hash, compression) VALUES
+				(1, 0, 1, 'sha256:${hash}', 'gzip'),
+				(2, 0, 2, 'sha256:${hash}', 'zstd');
+			INSERT INTO object (cache_id, store_path_hash, store_path, nar_id, created_at) VALUES
+				(1, '${'a'.repeat(32)}', '/nix/store/${'a'.repeat(32)}-x', 1, datetime('now')),
+				(2, '${'a'.repeat(32)}', '/nix/store/${'a'.repeat(32)}-x', 2, datetime('now'));
+		`);
+		const r2 = new Map<string, Uint8Array>([
+			['nar/gz-key', new Uint8Array([0x1f, 0x8b, 0x08, 0x00])],
+			['nar/zst-key', new Uint8Array([0x28, 0xb5, 0x2f, 0xfd])]
+		]);
+		const env = {
+			ATTIC_DB: db,
+			CACHE_BUCKET: {
+				get: async (key: string) => {
+					const bytes = r2.get(key);
+					if (!bytes) return null;
+					return { size: bytes.length, body: new Response(bytes as BufferSource).body };
+				}
+			}
+		} as unknown as App.Platform['env'];
+
+		const zstRes = await serveStore(new Request(`https://cache.test/_nar_v2/${hash}.nar.zst`), env);
+		expect(zstRes.status).toBe(200);
+		expect(new Uint8Array(await zstRes.arrayBuffer())).toEqual(r2.get('nar/zst-key'));
+
+		const gzRes = await serveStore(new Request(`https://cache.test/_nar_v2/${hash}.nar.gz`), env);
+		expect(gzRes.status).toBe(200);
+		expect(new Uint8Array(await gzRes.arrayBuffer())).toEqual(r2.get('nar/gz-key'));
 	});
 	it('charges cold reads to the client the gateway stamped, before touching D1', async () => {
 		const prepare = vi.fn();

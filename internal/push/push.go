@@ -51,6 +51,10 @@ const chunkUploadJobs = 4
 // Concurrent SHA-256 workers for overlapping Pass-1 hashing with FastCDC.
 const chunkHashJobs = 4
 
+// Cap live pre-compressed <8 MiB payloads waiting on uploadGate / retries so
+// high --jobs values cannot retain unbounded buffers under server backpressure.
+const precompressInFlightLimit = 8
+
 // Upper cap for slices returned to chunkBufPool so an unusually incompressible
 // chunk cannot pin an oversized allocation in the pool.
 const maxPooledChunkCap = chunker.MaxChunk + 1<<20
@@ -60,6 +64,8 @@ var (
 	// Process-wide Pass-1 hashing budget so --jobs does not multiply pooled
 	// chunk buffers across concurrent large uploads.
 	hashSlots = make(chan struct{}, chunkHashJobs)
+	// Process-wide cap on live pre-compressed simple-upload payloads.
+	precompressSlots = make(chan struct{}, precompressInFlightLimit)
 
 	chunkBufPool = sync.Pool{
 		New: func() any {
@@ -389,8 +395,14 @@ func (p *Pusher) uploadSimple(
 	if p.Client.SupportsZstdUpload(p.Cache) &&
 		info.NarSize > 0 &&
 		info.NarSize < zstdChunkedThreshold {
+		select {
+		case precompressSlots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		payload, compression, err := preparePrecompressedNar(ctx, info)
 		if err != nil {
+			<-precompressSlots
 			return nil, err
 		}
 		var attempt int
@@ -412,12 +424,33 @@ func (p *Pusher) uploadSimple(
 			int64(len(payload)),
 			compression,
 		)
+		<-precompressSlots
 		if err != nil {
+			// During a rolling deploy/rollback, discovery can hit a new Worker
+			// while PUT lands on an older Worker that ignores
+			// X-Nimbus-Nar-Compression and rejects the compressed bytes with
+			// 400 NAR hash mismatch. Fall back to raw upload once.
+			var apiErr *api.Error
+			if compression == "zstd" &&
+				errors.As(err, &apiErr) &&
+				apiErr.Status == 400 &&
+				strings.Contains(apiErr.Message, "NAR hash mismatch") {
+				sent(0)
+				return p.uploadSimpleRaw(ctx, info, sent)
+			}
 			return nil, fmt.Errorf("upload: %w", err)
 		}
 		return result, nil
 	}
 
+	return p.uploadSimpleRaw(ctx, info, sent)
+}
+
+func (p *Pusher) uploadSimpleRaw(
+	ctx context.Context,
+	info nix.PathInfo,
+	sent func(int64),
+) (*api.UploadResult, error) {
 	if info.NarSize >= 0 && info.NarSize <= smallNarBufferLimit {
 		var cached []byte
 		var dumped bool

@@ -598,5 +598,17 @@ describe('pre-compressed zstd upload-path', () => {
 			body: fakeZstd
 		});
 		expect((await handleUploadPath(corrupt, env, undefined, () => true)).status).toBe(400);
+
+		// Short body disagrees with Content-Length and returns 400.
+		const shortBody = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info': JSON.stringify(makeInfo()),
+				[NAR_COMPRESSION_HEADER]: 'zstd',
+				'Content-Length': String(fakeZstd.length + 10)
+			},
+			body: fakeZstd
+		});
+		expect((await handleUploadPath(shortBody, env, undefined, () => true)).status).toBe(400);
 	});
 });

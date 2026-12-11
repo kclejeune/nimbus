@@ -257,14 +257,43 @@ export function proxyNarinfoUrl(
  * would let a client mint unlimited distinct edge keys for the same NAR, each
  * a full D1+R2 miss.
  */
+/** Map a NAR URL's trailing extension to its canonical codec name, or
+ * undefined for a bare `.nar` (or unknown alias). Keeping a closed set of 4
+ * codec suffixes prevents cache-key busting while keeping multi-codec NARs
+ * (e.g. `.nar.zst` vs `.nar.gz`) distinct in both edge cache and D1 lookup. */
+export function narExtensionCompression(filename: string): string | undefined {
+	if (filename.endsWith('.zst') || filename.endsWith('.zstd')) return 'zstd';
+	if (filename.endsWith('.gz') || filename.endsWith('.gzip')) return 'gzip';
+	if (filename.endsWith('.xz')) return 'xz';
+	if (filename.endsWith('.br')) return 'brotli';
+	return undefined;
+}
+
+function canonicalNarSuffix(compression: string | undefined): string {
+	switch (compression) {
+		case 'zstd':
+			return '.nar.zst';
+		case 'gzip':
+			return '.nar.gz';
+		case 'xz':
+			return '.nar.xz';
+		case 'brotli':
+			return '.nar.br';
+		default:
+			return '.nar';
+	}
+}
+
 export function narStoreUrl(
 	request: Request,
 	cache: { id: number; is_public: number },
 	filename: string
 ): URL {
 	const url = new URL(request.url);
-	// serveNar resolves only the prefix. Extension aliases must share its key.
-	const canonical = `${filename.split('.')[0]}.nar`;
+	// Fold arbitrary mid-name aliases (e.g. `<hash>.random.nar.zst`) while
+	// preserving the canonical codec extension so multi-codec public NARs do
+	// not collide on one edge entry.
+	const canonical = `${filename.split('.')[0]}${canonicalNarSuffix(narExtensionCompression(filename))}`;
 	url.pathname =
 		cache.is_public === 1 ? `/_nar_v2/${canonical}` : `/_nar_scoped_v2/${cache.id}/${canonical}`;
 	url.search = '';
@@ -357,8 +386,18 @@ async function serveStoreInner(
 		);
 	if (segments.length === 3 && segments[0] === '_touch' && /^\d+$/.test(segments[1]))
 		return serveTouch(env, Number(segments[1]), decodeURIComponent(segments[2]), request);
-	if (segments.length === 3 && segments[0] === '_manifest' && /^(public|\d+)$/.test(segments[1]))
-		return serveManifest(env, segments[1], decodeURIComponent(segments[2]), ctx);
+	if (
+		(segments.length === 3 || segments.length === 4) &&
+		segments[0] === '_manifest' &&
+		/^(public|\d+)$/.test(segments[1])
+	)
+		return serveManifest(
+			env,
+			segments[1],
+			decodeURIComponent(segments[2]),
+			ctx,
+			segments[3] ? decodeURIComponent(segments[3]) : undefined
+		);
 	// Charges its own budget, and only when there are upstreams to probe.
 	if (segments[0] === UPSTREAM_NAR_PREFIX) {
 		// Root: /_upstream_nar/~/<file>; per cache: /_upstream_nar/<name>/<id>/<file>.
@@ -958,14 +997,15 @@ async function serveNar(
 ): Promise<Response> {
 	const narHashRaw = filename.split('.')[0];
 	if (!narHashRaw) return errorResponse(400, 'Invalid NAR path');
+	const requestedCompression = narExtensionCompression(filename);
 
 	// Read the manifest directly from D1 when available: serveNar already runs
 	// behind a year-long immutable edge cache, so a nested /_manifest loopback
 	// (30 s TTL) missed on nearly every NAR miss while adding another RPC hop.
 	const found = await measure('manifest', () =>
 		env.ATTIC_DB
-			? readManifest(env, narHashRaw, cacheId, ctx)
-			: loadManifest(env, ctx, narHashRaw, cacheId)
+			? readManifest(env, narHashRaw, cacheId, ctx, requestedCompression)
+			: loadManifest(env, ctx, narHashRaw, cacheId, requestedCompression)
 	);
 	if (!found) {
 		// The gateway turns this 404 into an upstream redirect when the cache

@@ -475,10 +475,11 @@ export function readManifest(
 	env: App.Platform['env'],
 	hash: string,
 	cacheId?: number,
-	ctx?: ExecutionContext
+	ctx?: ExecutionContext,
+	compression?: string
 ): Promise<Awaited<ReturnType<typeof db.findNarWithChunks>>> {
 	return hedgedReplicaRead(env.ATTIC_DB, ctx, (session) =>
-		db.findNarWithChunks(session, [`sha256:${hash}`, hash], cacheId)
+		db.findNarWithChunks(session, [`sha256:${hash}`, hash], cacheId, compression)
 	);
 }
 
@@ -486,9 +487,16 @@ export async function serveManifest(
 	env: App.Platform['env'],
 	scope: string,
 	hash: string,
-	ctx?: ExecutionContext
+	ctx?: ExecutionContext,
+	compression?: string
 ): Promise<Response> {
-	const found = await readManifest(env, hash, scope === 'public' ? undefined : Number(scope), ctx);
+	const found = await readManifest(
+		env,
+		hash,
+		scope === 'public' ? undefined : Number(scope),
+		ctx,
+		compression
+	);
 	return cachedJson(found, candidateTag('nar', hash), SHORT_CACHE_CONTROL);
 }
 
@@ -496,12 +504,14 @@ export async function loadManifest(
 	env: App.Platform['env'],
 	ctx: ExecutionContext | undefined,
 	hash: string,
-	cacheId?: number
+	cacheId?: number,
+	compression?: string
 ): Promise<Awaited<ReturnType<typeof db.findNarWithChunks>>> {
 	const scope = cacheId === undefined ? 'public' : String(cacheId);
-	const request = internalRequest(env, `/_manifest/${scope}/${encodeURIComponent(hash)}`);
+	const suffix = compression ? `/${encodeURIComponent(compression)}` : '';
+	const request = internalRequest(env, `/_manifest/${scope}/${encodeURIComponent(hash)}${suffix}`);
 	return internalJson(
-		await viaStore(ctx, request, () => serveManifest(env, scope, hash, ctx)),
+		await viaStore(ctx, request, () => serveManifest(env, scope, hash, ctx, compression)),
 		'NAR manifest temporarily unavailable'
 	);
 }

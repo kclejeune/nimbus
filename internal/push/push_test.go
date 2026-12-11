@@ -492,3 +492,79 @@ func TestUploadSimplePrecompressedZstd(t *testing.T) {
 		t.Fatalf("lastSent = %d, want logical NAR size %d", lastSent, rawNar.Len())
 	}
 }
+
+func TestUploadSimplePrecompressedFallsBackToRawOnMixedWorkerRollout(t *testing.T) {
+	dir := t.TempDir()
+	sample := filepath.Join(dir, "rollout")
+	if err := os.WriteFile(sample, bytes.Repeat([]byte("rollout-test-"), 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var rawNar bytes.Buffer
+	if err := nix.DumpPath(context.Background(), &rawNar, sample); err != nil {
+		t.Fatal(err)
+	}
+	rawSum := sha256.Sum256(rawNar.Bytes())
+	rawHash := hex.EncodeToString(rawSum[:])
+
+	sawZstd, sawRaw := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_api/v1/get-missing-paths":
+			// Simulate new Worker advertising zstd during discovery.
+			w.Header().Set("X-Nimbus-Upload-Compression", "zstd")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"missing_paths":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}`)
+		case "/_api/v1/upload-path":
+			body, _ := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if r.Header.Get("X-Nimbus-Nar-Compression") == "zstd" {
+				// Simulate older Worker ignoring the header and rejecting hash mismatch.
+				sawZstd++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(
+					w,
+					`{"message":"NAR hash mismatch: expected `+rawHash+`, got 0000"}`,
+				)
+				return
+			}
+			sawRaw++
+			if !bytes.Equal(body, rawNar.Bytes()) {
+				t.Errorf("fallback raw payload mismatch")
+				w.WriteHeader(400)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"kind":"uploaded"}`)
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	client := api.New(server.URL, "token")
+	if _, err := client.GetMissingPaths(
+		context.Background(),
+		"test",
+		[]string{strings.Repeat("b", 32)},
+		false,
+	); err != nil {
+		t.Fatal(err)
+	}
+	p := Pusher{Client: client, Cache: "test"}
+	if _, err := p.uploadOne(
+		context.Background(),
+		nix.PathInfo{
+			Path:    sample,
+			NarHash: "sha256:" + rawHash,
+			NarSize: int64(rawNar.Len()),
+		},
+		func(int64) {},
+	); err != nil {
+		t.Fatalf("uploadOne rollout fallback failed: %v", err)
+	}
+	if sawZstd != 1 || sawRaw != 1 {
+		t.Fatalf("sawZstd=%d sawRaw=%d, want 1 and 1", sawZstd, sawRaw)
+	}
+}

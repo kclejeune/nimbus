@@ -9,6 +9,7 @@ import {
 	decompress as zstdDecompressRaw,
 	decompressWith as zstdDecompressWithRaw
 } from './zstd-lib/simple/decompress.js';
+import { validateZstdWindowSizes } from './zstd-frame';
 
 let initialized: Promise<void> | null = null;
 
@@ -43,11 +44,15 @@ export function zstdDecompress(data: Uint8Array, maxSize: number): Uint8Array {
 }
 
 /** Zero-copy zstd decompression into the WASM heap for callers that only need
- * to hash or stream the raw bytes while holding the single-slot WASM lock. */
+ * to hash or stream the raw bytes while holding the single-slot WASM lock.
+ * Also enforces streaming-safe window bounds so stored client frames are always
+ * readable by libarchive/Nix. */
 export function zstdDecompressWith<T>(
 	data: Uint8Array,
 	maxSize: number,
 	fn: (raw: Uint8Array) => Promise<T> | T
 ): Promise<T> {
+	const frameErr = validateZstdWindowSizes(data);
+	if (frameErr) return Promise.reject(new Error(frameErr));
 	return zstdDecompressWithRaw(data, maxSize, fn);
 }
