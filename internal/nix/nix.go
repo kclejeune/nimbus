@@ -2,18 +2,24 @@
 package nix
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path"
 	"strings"
 )
 
 const StoreDir = "/nix/store"
+
+// Bound argv size for nix / nix-store invocations on large --stdin pushes.
+const nixArgBatchSize = 500
 
 // PathInfo is the metadata needed to upload one store path.
 type PathInfo struct {
@@ -47,23 +53,28 @@ func HashPart(storePath string) string {
 // not. Unlike `nix path-info`, `nix-store --check-validity --print-invalid`
 // reports invalid paths on stdout without failing the whole query.
 func SplitValid(ctx context.Context, paths []string) (valid, invalid []string, err error) {
-	args := append([]string{"--check-validity", "--print-invalid"}, paths...)
-	cmd := exec.CommandContext(ctx, "nix-store", args...)
-	out, err := cmd.Output()
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return nil, nil, fmt.Errorf(
-				"nix-store --check-validity: %s",
-				strings.TrimSpace(string(ee.Stderr)),
-			)
-		}
-		return nil, nil, fmt.Errorf("nix-store --check-validity: %w", err)
+	if len(paths) == 0 {
+		return nil, nil, nil
 	}
-
 	invalidSet := make(map[string]bool)
-	for line := range strings.SplitSeq(string(out), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			invalidSet[line] = true
+	for start := 0; start < len(paths); start += nixArgBatchSize {
+		batch := paths[start:min(start+nixArgBatchSize, len(paths))]
+		args := append([]string{"--check-validity", "--print-invalid"}, batch...)
+		cmd := exec.CommandContext(ctx, "nix-store", args...)
+		out, err := cmd.Output()
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				return nil, nil, fmt.Errorf(
+					"nix-store --check-validity: %s",
+					strings.TrimSpace(string(ee.Stderr)),
+				)
+			}
+			return nil, nil, fmt.Errorf("nix-store --check-validity: %w", err)
+		}
+		for line := range strings.SplitSeq(string(out), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				invalidSet[line] = true
+			}
 		}
 	}
 	for _, p := range paths {
@@ -75,6 +86,62 @@ func SplitValid(ctx context.Context, paths []string) (valid, invalid []string, e
 	}
 	return valid, invalid, nil
 }
+
+// ResolveValidPathInfos returns path metadata (optionally recursive) for every
+// valid path in paths, plus the slice of invalid paths. On the common all-valid
+// path it completes in a single `nix path-info` invocation instead of running
+// `nix-store --check-validity` up front, falling back to SplitValid only when
+// an input path is missing on disk or rejected by `nix path-info`.
+func ResolveValidPathInfos(
+	ctx context.Context,
+	paths []string,
+	recursive bool,
+) (infos []PathInfo, invalid []string, err error) {
+	if len(paths) == 0 {
+		return nil, nil, nil
+	}
+
+	// Quick local-existence precheck: if any path is missing on disk, skip the
+	// doomed optimistic `nix path-info` call and go straight to SplitValid.
+	allPresent := true
+	for _, p := range paths {
+		if _, statErr := os.Lstat(p); statErr != nil {
+			allPresent = false
+			break
+		}
+	}
+
+	var firstErr error
+	if allPresent {
+		infos, firstErr = queryPathInfo(ctx, paths, recursive)
+		if firstErr == nil {
+			return infos, nil, nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+	}
+
+	valid, invalid, err := SplitValid(ctx, paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(valid) == 0 {
+		return nil, invalid, nil
+	}
+	if len(invalid) == 0 && firstErr != nil {
+		// All paths are valid, so the earlier queryPathInfo failure was not
+		// caused by invalid inputs; surface it directly.
+		return nil, nil, firstErr
+	}
+	infos, err = queryPathInfo(ctx, valid, recursive)
+	if err != nil {
+		return nil, invalid, err
+	}
+	return infos, invalid, nil
+}
+
+var errInvalidStorePath = errors.New("path is not valid in the local store")
 
 // rawPathInfo tolerates both `nix path-info --json` output shapes: an array
 // of objects with a "path" field (older) or an object keyed by path (newer).
@@ -100,6 +167,32 @@ func PathInfoFor(ctx context.Context, paths []string) ([]PathInfo, error) {
 }
 
 func queryPathInfo(ctx context.Context, paths []string, recursive bool) ([]PathInfo, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	if len(paths) <= nixArgBatchSize {
+		return queryPathInfoBatch(ctx, paths, recursive)
+	}
+	seen := make(map[string]struct{}, len(paths))
+	var merged []PathInfo
+	for start := 0; start < len(paths); start += nixArgBatchSize {
+		batch := paths[start:min(start+nixArgBatchSize, len(paths))]
+		infos, err := queryPathInfoBatch(ctx, batch, recursive)
+		if err != nil {
+			return nil, err
+		}
+		for _, info := range infos {
+			if _, ok := seen[info.Path]; ok {
+				continue
+			}
+			seen[info.Path] = struct{}{}
+			merged = append(merged, info)
+		}
+	}
+	return merged, nil
+}
+
+func queryPathInfoBatch(ctx context.Context, paths []string, recursive bool) ([]PathInfo, error) {
 	args := []string{"path-info", "--json"}
 	if recursive {
 		args = append(args, "--recursive")
@@ -115,25 +208,15 @@ func queryPathInfo(ctx context.Context, paths []string, recursive bool) ([]PathI
 		return nil, fmt.Errorf("nix path-info: %w", err)
 	}
 
-	var raws []rawPathInfo
-	var asArray []rawPathInfo
-	if err := json.Unmarshal(out, &asArray); err == nil {
-		raws = asArray
-	} else {
-		var asMap map[string]rawPathInfo
-		if err := json.Unmarshal(out, &asMap); err != nil {
-			return nil, fmt.Errorf("parsing nix path-info output: %w", err)
-		}
-		for p, raw := range asMap {
-			raw.Path = p
-			raws = append(raws, raw)
-		}
+	raws, err := parseRawPathInfos(out)
+	if err != nil {
+		return nil, err
 	}
 
 	infos := make([]PathInfo, 0, len(raws))
 	for _, raw := range raws {
 		if raw.Valid != nil && !*raw.Valid {
-			return nil, fmt.Errorf("path is not valid in the local store: %s", raw.Path)
+			return nil, fmt.Errorf("%w: %s", errInvalidStorePath, raw.Path)
 		}
 		narHash, err := normalizeNarHash(raw.NarHash)
 		if err != nil {
@@ -159,11 +242,48 @@ func queryPathInfo(ctx context.Context, paths []string, recursive bool) ([]PathI
 	return infos, nil
 }
 
-// DumpPath streams the NAR serialization of a store path to w via
-// `nix-store --dump`. Deferring to Nix guarantees the bytes match the narHash
-// that `nix path-info` reported; go-nix's writer miscounts entries whose names
-// start with ".." (e.g. Mercurial's bin/..hg-wrapped-wrapped).
+// parseRawPathInfos peeks at the leading JSON token so modern Nix's map output
+// does not waste a failed array unmarshal on every call.
+func parseRawPathInfos(out []byte) ([]rawPathInfo, error) {
+	trimmed := bytes.TrimLeft(out, " \t\r\n")
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var asArray []rawPathInfo
+		if err := json.Unmarshal(trimmed, &asArray); err != nil {
+			return nil, fmt.Errorf("parsing nix path-info output: %w", err)
+		}
+		return asArray, nil
+	}
+	var asMap map[string]*rawPathInfo
+	if err := json.Unmarshal(trimmed, &asMap); err != nil {
+		return nil, fmt.Errorf("parsing nix path-info output: %w", err)
+	}
+	raws := make([]rawPathInfo, 0, len(asMap))
+	for p, raw := range asMap {
+		if raw == nil {
+			f := false
+			raws = append(raws, rawPathInfo{Path: p, Valid: &f})
+			continue
+		}
+		info := *raw
+		info.Path = p
+		raws = append(raws, info)
+	}
+	return raws, nil
+}
+
+// DumpPath streams the NAR serialization of a store path to w. When the path
+// is locally readable it serializes in-process without spawning `nix-store
+// --dump`, falling back to the subprocess when the path is not directly
+// accessible on the local filesystem (e.g. remote stores or mocked tests).
 func DumpPath(ctx context.Context, w io.Writer, storePath string) error {
+	info, err := os.Lstat(storePath)
+	if err != nil {
+		return dumpPathSubprocess(ctx, w, storePath)
+	}
+	return dumpPathNative(ctx, w, storePath, info)
+}
+
+func dumpPathSubprocess(ctx context.Context, w io.Writer, storePath string) error {
 	cmd := exec.CommandContext(ctx, "nix-store", "--dump", storePath)
 	cmd.Stdout = w
 	var stderr strings.Builder

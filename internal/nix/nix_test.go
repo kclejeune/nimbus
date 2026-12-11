@@ -59,3 +59,34 @@ func TestDumpPathDoubleDotEntryName(t *testing.T) {
 		t.Errorf("NAR hash mismatch: DumpPath output %s, nix-hash reports %s", got, want)
 	}
 }
+
+func TestParseRawPathInfosBothShapesAndNull(t *testing.T) {
+	arrJSON := []byte(
+		`[{"path":"/nix/store/aaa-one","narHash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","narSize":42}]`,
+	)
+	raws, err := parseRawPathInfos(arrJSON)
+	if err != nil || len(raws) != 1 || raws[0].Path != "/nix/store/aaa-one" ||
+		raws[0].NarSize != 42 {
+		t.Fatalf("array parse: raws=%+v err=%v", raws, err)
+	}
+
+	mapJSON := []byte(
+		` { "/nix/store/bbb-two": {"narHash":"sha256:1111111111111111111111111111111111111111111111111111111111111111","narSize":99}, "/nix/store/ccc-missing": null } `,
+	)
+	raws, err = parseRawPathInfos(mapJSON)
+	if err != nil || len(raws) != 2 {
+		t.Fatalf("map parse: raws=%+v err=%v", raws, err)
+	}
+	sawValid, sawNull := false, false
+	for _, r := range raws {
+		switch r.Path {
+		case "/nix/store/bbb-two":
+			sawValid = r.NarSize == 99 && r.Valid == nil
+		case "/nix/store/ccc-missing":
+			sawNull = r.Valid != nil && !*r.Valid
+		}
+	}
+	if !sawValid || !sawNull {
+		t.Fatalf("unexpected map parse entries: %+v", raws)
+	}
+}
