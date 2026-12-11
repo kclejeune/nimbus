@@ -11,11 +11,14 @@ import {
 	handleCdcChunkPut,
 	handleStreamingUpload,
 	handleUploadPath,
+	MAX_PRECOMPRESSED_NAR_SIZE,
+	NAR_COMPRESSION_HEADER,
 	UPLOAD_SLOT_BYTES,
 	uploadWeight,
 	validateManifest,
 	type CdcManifest
 } from './upload';
+import * as compressionMod from './compression';
 
 vi.mock('./compression', async () => (await import('./test-db')).fakeCompression());
 
@@ -422,5 +425,178 @@ describe('MemoryBudget', () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe('pre-compressed zstd upload-path', () => {
+	let fixture: ReturnType<typeof testDatabase>;
+	let env: App.Platform['env'];
+	let put: ReturnType<typeof vi.fn>;
+	const raw = new Uint8Array([10, 20, 30, 40, 50]);
+	const rawHash = createHash('sha256').update(raw).digest('hex');
+	const fakeZstd = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 9, 9]);
+
+	const makeInfo = (storePathHash = 'a'.repeat(32)) => ({
+		cache: 'test',
+		store_path_hash: storePathHash,
+		store_path: `/nix/store/${storePathHash}-test`,
+		references: [],
+		sigs: [],
+		system: null,
+		deriver: null,
+		ca: null,
+		nar_hash: `sha256:${rawHash}`
+	});
+
+	beforeEach(() => {
+		invalidateCacheRow();
+		fixture = testDatabase();
+		fixture.sqlite.exec(
+			"INSERT INTO cache (name, keypair, compression, created_at) VALUES ('test', '', 'zstd', datetime('now'))"
+		);
+		put = vi.fn(async () => ({}));
+		env = { ATTIC_DB: fixture.db, CACHE_BUCKET: { put } } as unknown as App.Platform['env'];
+	});
+
+	afterEach(() => {
+		fixture.sqlite.close();
+		vi.restoreAllMocks();
+	});
+
+	it('verifies decompressed hash and stores the client zstd frame verbatim without re-compressing', async () => {
+		const compressSpy = vi.spyOn(compressionMod, 'compressRawBytes');
+		vi.spyOn(compressionMod, 'zstdDecompressWith').mockImplementation(async (data, maxSize, fn) => {
+			expect(data).toEqual(fakeZstd);
+			expect(maxSize).toBe(MAX_PRECOMPRESSED_NAR_SIZE);
+			return fn(raw);
+		});
+
+		const req = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info': JSON.stringify(makeInfo()),
+				[NAR_COMPRESSION_HEADER]: 'zstd',
+				'Content-Length': String(fakeZstd.length)
+			},
+			body: fakeZstd
+		});
+		const res = await handleUploadPath(req, env, undefined, () => true);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({ kind: 'uploaded', file_size: fakeZstd.length });
+		expect(compressSpy).not.toHaveBeenCalled();
+		expect(put).toHaveBeenCalledOnce();
+		expect(put.mock.calls[0][1]).toEqual(fakeZstd);
+		expect(
+			fixture.sqlite.prepare('SELECT nar_size, file_size, compression, state FROM nar').get()
+		).toMatchObject({
+			nar_size: raw.length,
+			file_size: fakeZstd.length,
+			compression: 'zstd',
+			state: 'V'
+		});
+	});
+
+	it('deduplicates against an existing NAR after verifying possession via decompression', async () => {
+		vi.spyOn(compressionMod, 'zstdDecompressWith').mockImplementation(async (_d, _m, fn) =>
+			fn(raw)
+		);
+		// Seed first upload.
+		const first = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info': JSON.stringify(makeInfo('a'.repeat(32))),
+				[NAR_COMPRESSION_HEADER]: 'zstd',
+				'Content-Length': String(fakeZstd.length)
+			},
+			body: fakeZstd
+		});
+		expect((await handleUploadPath(first, env, undefined, () => true)).status).toBe(200);
+		expect(put).toHaveBeenCalledTimes(1);
+
+		// Second upload with same NAR hash deduplicates without writing to R2.
+		const second = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info': JSON.stringify(makeInfo('b'.repeat(32))),
+				[NAR_COMPRESSION_HEADER]: 'zstd',
+				'Content-Length': String(fakeZstd.length)
+			},
+			body: fakeZstd
+		});
+		const res = await handleUploadPath(second, env, undefined, () => true);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({ kind: 'deduplicated' });
+		expect(put).toHaveBeenCalledTimes(1);
+		expect(fixture.sqlite.prepare('SELECT holders_count FROM nar').get()).toMatchObject({
+			holders_count: 0
+		});
+	});
+
+	it('rejects hash mismatch, invalid zstd, unsupported encodings, preamble, and oversized bodies', async () => {
+		// Unsupported encoding.
+		const badEnc = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info': JSON.stringify(makeInfo()),
+				[NAR_COMPRESSION_HEADER]: 'lz4',
+				'Content-Length': String(fakeZstd.length)
+			},
+			body: fakeZstd
+		});
+		expect((await handleUploadPath(badEnc, env, undefined, () => true)).status).toBe(400);
+
+		// Preamble + pre-compressed header rejected.
+		const badPreamble = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info-Preamble-Size': '10',
+				[NAR_COMPRESSION_HEADER]: 'zstd'
+			},
+			body: fakeZstd
+		});
+		expect((await handleUploadPath(badPreamble, env, undefined, () => true)).status).toBe(400);
+
+		// Oversized declared Content-Length returns 413.
+		const tooLarge = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info': JSON.stringify(makeInfo()),
+				[NAR_COMPRESSION_HEADER]: 'zstd',
+				'Content-Length': String(20 * 1024 * 1024)
+			},
+			body: fakeZstd
+		});
+		expect((await handleUploadPath(tooLarge, env, undefined, () => true)).status).toBe(413);
+
+		// Hash mismatch returns 400 and does not write to R2.
+		vi.spyOn(compressionMod, 'zstdDecompressWith').mockImplementationOnce(async (_d, _m, fn) =>
+			fn(new Uint8Array([99, 99, 99]))
+		);
+		const mismatch = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info': JSON.stringify(makeInfo()),
+				[NAR_COMPRESSION_HEADER]: 'zstd',
+				'Content-Length': String(fakeZstd.length)
+			},
+			body: fakeZstd
+		});
+		expect((await handleUploadPath(mismatch, env, undefined, () => true)).status).toBe(400);
+		expect(put).not.toHaveBeenCalled();
+
+		// Invalid zstd frame returns 400.
+		vi.spyOn(compressionMod, 'zstdDecompressWith').mockRejectedValueOnce(
+			new Error('corrupt zstd frame')
+		);
+		const corrupt = new Request('https://cache.test/_api/v1/upload-path', {
+			method: 'PUT',
+			headers: {
+				'X-Attic-Nar-Info': JSON.stringify(makeInfo()),
+				[NAR_COMPRESSION_HEADER]: 'zstd',
+				'Content-Length': String(fakeZstd.length)
+			},
+			body: fakeZstd
+		});
+		expect((await handleUploadPath(corrupt, env, undefined, () => true)).status).toBe(400);
 	});
 });

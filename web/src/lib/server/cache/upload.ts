@@ -54,6 +54,10 @@ type Env = App.Platform['env'];
 /** Bodies at or below this are buffered whole; larger ones stream (also the
  * routing threshold for pull-through ingestion). */
 export const MAX_BUFFERED_SIZE = 15 * 1024 * 1024;
+/** Single-chunk pre-compressed NARs must decompress strictly below the chunking
+ * threshold so the client's zstd frame maps 1:1 to the stored R2 object. */
+export const MAX_PRECOMPRESSED_NAR_SIZE = NAR_CHUNK_THRESHOLD - 1;
+const MAX_PRECOMPRESSED_BODY_SIZE = NAR_CHUNK_THRESHOLD + 64 * 1024;
 const MAX_PREAMBLE_SIZE = 1024 * 1024;
 /** Upper bound on a single CDC chunk — matches the chunker's MAX_CHUNK. */
 const CDC_MAX_CHUNK = 16 * 1024 * 1024;
@@ -177,13 +181,24 @@ export async function admitUpload(
 	route: 'path' | 'chunk'
 ): Promise<UploadAdmission> {
 	const declared = route === 'path' ? declaredLength(request) : null;
-	const weight = uploadWeight(declared);
+	const precompressed = route === 'path' && request.headers.has(NAR_COMPRESSION_HEADER);
+	// Pre-compressed uploads carry a compressed Content-Length that does not
+	// bound decompressed size; charge for the compressed body plus a single
+	// NAR_CHUNK_THRESHOLD decompression window (shrunk after verification).
+	const weight = precompressed
+		? Math.min(
+				UPLOAD_SLOT_BYTES,
+				(declared ?? NAR_CHUNK_THRESHOLD) + NAR_CHUNK_THRESHOLD + UPLOAD_STREAM_SLACK_BYTES
+			)
+		: uploadWeight(declared);
 	// A path upload without Content-Length is the stock attic client, which
 	// streams every NAR and never retries a 503; give it room to queue behind
 	// its own fan-out. Everything else keeps the short wait, since a waiter
 	// whose client disconnected holds the queue head until its deadline.
 	const waitMs =
-		route === 'path' && declared === null ? STREAMED_ADMISSION_WAIT_MS : ADMISSION_WAIT_MS;
+		route === 'path' && !precompressed && declared === null
+			? STREAMED_ADMISSION_WAIT_MS
+			: ADMISSION_WAIT_MS;
 	return acquireUpload(weight, waitMs, route);
 }
 
@@ -195,6 +210,8 @@ function declaredLength(request: Request): number | null {
 
 const NAR_INFO_HEADER = 'X-Attic-Nar-Info';
 const NAR_INFO_PREAMBLE_HEADER = 'X-Attic-Nar-Info-Preamble-Size';
+export const NAR_COMPRESSION_HEADER = 'X-Nimbus-Nar-Compression';
+export const UPLOAD_COMPRESSION_ADVERTISE_HEADER = 'X-Nimbus-Upload-Compression';
 
 /** A publishTrust-guarded object insert changed no row: the upstream's key,
  * URL, subscription or the cache's liveness changed between the trust check
@@ -819,6 +836,12 @@ export async function handleUploadPath(
 	// unknown (chunked transfer encoding) and forces the streaming path.
 	let narLength = declaredLength(request);
 
+	const uploadEncodingRaw = request.headers.get(NAR_COMPRESSION_HEADER);
+	const uploadEncoding = uploadEncodingRaw ? uploadEncodingRaw.trim().toLowerCase() : null;
+	if (uploadEncoding !== null && uploadEncoding !== 'zstd') {
+		return errorResponse(400, `Unsupported upload compression: ${uploadEncoding}`);
+	}
+
 	const headerRaw = request.headers.get(NAR_INFO_HEADER);
 	if (headerRaw) {
 		try {
@@ -827,6 +850,9 @@ export async function handleUploadPath(
 			return errorResponse(400, `Invalid NAR info: ${e}`);
 		}
 	} else {
+		if (uploadEncoding !== null) {
+			return errorResponse(400, 'Pre-compressed uploads require X-Attic-Nar-Info header');
+		}
 		const preambleSizeRaw = request.headers.get(NAR_INFO_PREAMBLE_HEADER);
 		if (!preambleSizeRaw) return errorResponse(400, 'Missing NAR info');
 		const preambleSize = Number(preambleSizeRaw);
@@ -867,10 +893,25 @@ export async function handleUploadPath(
 
 	const defer = deferTo(ctx);
 	let response: Response;
+	let pushedNarBytes = narLength ?? 0;
 	// Dedup: an existing valid NAR with this hash just gains another object —
 	// after the client proves possession by streaming the claimed bytes.
 	const existing = await tryLockNarProbed(env, info.nar_hash, probe);
-	if (existing) {
+	if (uploadEncoding === 'zstd') {
+		const pre = await handlePrecompressedUpload(
+			env,
+			info,
+			cache.id,
+			uploadCompressionFor(cache.compression),
+			narBody,
+			narLength,
+			existing,
+			admission,
+			defer
+		);
+		response = pre.response;
+		pushedNarBytes = pre.narSize;
+	} else if (existing) {
 		// Possession verification only streams bytes into a digest. Keep the
 		// active-request slot and release the budget for compression buffers.
 		admission?.shrink(UPLOAD_STREAM_SLACK_BYTES);
@@ -894,19 +935,125 @@ export async function handleUploadPath(
 			// Capped at the declared length: admission charged for exactly that.
 			const body = await readAll(narBody, narLength, narLength);
 			if (!body) return errorResponse(400, 'Body exceeds declared Content-Length');
+			pushedNarBytes = body.length;
 			response = await handleBufferedUpload(env, info, cache.id, kind, body, defer);
 		} else {
 			response = await handleStreamingUpload(env, narBody, info, cache.id, kind, defer);
 		}
 	}
 	if (response.ok) {
-		// narLength is the raw NAR stream on the wire; a dedup push still
-		// transfers it (the possession proof), so it holds for both branches.
-		recordPush(env, info.cache, { deduplicated: !!existing, narBytes: narLength ?? 0 });
+		recordPush(env, info.cache, { deduplicated: !!existing, narBytes: pushedNarBytes });
 		ctx?.waitUntil(invalidateAfterUpload(ctx, cache, info.store_path_hash, info.nar_hash));
 		scheduleMarkUserPushed(env.ATTIC_DB, ctx, info.created_by);
 	}
 	return response;
+}
+
+/**
+ * Handle a client-compressed zstd upload on PUT /_api/v1/upload-path.
+ * Decompresses zero-copy inside the single WASM slot to verify both the zstd
+ * frame and SHA-256(raw) === info.nar_hash, then stores the client's zstd
+ * frame verbatim when the cache uses zstd (zero server-side WASM compression).
+ */
+async function handlePrecompressedUpload(
+	env: Env,
+	info: UploadNarInfo,
+	cacheId: number,
+	kind: CompressionKind,
+	narBody: ReadableStream<Uint8Array> | null,
+	declared: number | null,
+	existing: db.NarRow | null,
+	admission: UploadAdmission | null | undefined,
+	defer: Defer | undefined
+): Promise<{ response: Response; narSize: number }> {
+	const releaseExisting = async () => {
+		if (existing) await db.releaseNarLock(env.ATTIC_DB, existing.id).catch(() => {});
+	};
+
+	if (declared != null && declared > MAX_PRECOMPRESSED_BODY_SIZE) {
+		await narBody?.cancel().catch(() => {});
+		await releaseExisting();
+		return {
+			response: errorResponse(413, 'Pre-compressed NAR exceeds single-chunk limit'),
+			narSize: 0
+		};
+	}
+	if (!narBody) {
+		await releaseExisting();
+		return { response: errorResponse(400, 'Missing request body'), narSize: 0 };
+	}
+
+	let compressed: Uint8Array | null;
+	const readLimit = declared != null ? declared : MAX_PRECOMPRESSED_BODY_SIZE;
+	try {
+		compressed = await readAll(narBody, readLimit, declared ?? undefined);
+	} catch (e) {
+		await releaseExisting();
+		throw e;
+	}
+	if (!compressed) {
+		await releaseExisting();
+		return {
+			response:
+				declared != null
+					? errorResponse(400, 'Body exceeds declared Content-Length')
+					: errorResponse(413, 'Pre-compressed NAR exceeds single-chunk limit'),
+			narSize: 0
+		};
+	}
+	if (compressed.length === 0) {
+		await releaseExisting();
+		return { response: errorResponse(400, 'Empty request body'), narSize: 0 };
+	}
+
+	const expectedHash = stripSha256(info.nar_hash);
+	const needRawCopy = !existing && kind !== 'zstd';
+	let verified: { narSize: number; rawCopy: Uint8Array | null } | Response;
+	try {
+		await initZstd();
+		verified = await withWasmSlot(async () => {
+			try {
+				return await zstdDecompressWith(compressed!, MAX_PRECOMPRESSED_NAR_SIZE, async (raw) => {
+					const actual = toHex(await crypto.subtle.digest('SHA-256', raw as BufferSource));
+					if (actual !== expectedHash) {
+						return errorResponse(400, `NAR hash mismatch: expected ${expectedHash}, got ${actual}`);
+					}
+					return { narSize: raw.length, rawCopy: needRawCopy ? raw.slice() : null };
+				});
+			} catch (e) {
+				return errorResponse(400, `Invalid zstd NAR: ${e}`);
+			}
+		});
+	} catch (e) {
+		await releaseExisting();
+		throw e;
+	}
+	if (verified instanceof Response) {
+		await releaseExisting();
+		return { response: verified, narSize: 0 };
+	}
+
+	if (existing) {
+		admission?.shrink(UPLOAD_STREAM_SLACK_BYTES);
+		const response = await finishDeduplicated(env, info, cacheId, existing.id, defer);
+		return { response, narSize: verified.narSize };
+	}
+
+	if (kind !== 'zstd') {
+		// Cache switched away from zstd after discovery; re-encode from verified raw bytes.
+		const response = await handleBufferedUpload(env, info, cacheId, kind, verified.rawCopy!, defer);
+		return { response, narSize: verified.narSize };
+	}
+
+	admission?.shrink(Math.min(UPLOAD_SLOT_BYTES, compressed.byteLength + UPLOAD_STREAM_SLACK_BYTES));
+	const fileHash = toHex(await crypto.subtle.digest('SHA-256', compressed as BufferSource));
+	const response = await storeSingleChunkNar(env, info, cacheId, 'zstd', {
+		narSize: verified.narSize,
+		data: compressed,
+		fileHash,
+		defer
+	});
+	return { response, narSize: verified.narSize };
 }
 
 /** Isolate-level dedup so a multi-thousand-path push marks user.has_pushed at
@@ -983,31 +1130,49 @@ export async function handleBufferedUpload(
 			? narHash
 			: toHex(await crypto.subtle.digest('SHA-256', data as BufferSource)));
 
+	return storeSingleChunkNar(env, info, cacheId, kind, {
+		narSize: body.length,
+		data,
+		fileHash,
+		defer
+	});
+}
+
+async function storeSingleChunkNar(
+	env: Env,
+	info: UploadNarInfo,
+	cacheId: number,
+	kind: CompressionKind,
+	opts: { narSize: number; data: Uint8Array; fileHash: string; defer?: Defer }
+): Promise<Response> {
 	const storageKey = versionedKey('nar', stripSha256(info.nar_hash), kind);
 	const stored = await storeChunk(
 		env,
 		{
 			state: 'P',
 			chunk_hash: info.nar_hash,
-			chunk_size: body.length,
-			file_hash: fileHash,
-			file_size: data.length,
+			chunk_size: opts.narSize,
+			file_hash: opts.fileHash,
+			file_size: opts.data.length,
 			compression: kind,
 			remote_file: remoteFileJson(storageKey),
 			remote_file_id: storageKey
 		},
-		data
+		opts.data
 	);
 	const fresh = stored.state !== 'V';
-	recordStoreWrite(env, { deduplicated: !fresh, fileBytes: stored.file_size ?? data.length });
+	recordStoreWrite(env, {
+		deduplicated: !fresh,
+		fileBytes: stored.file_size ?? opts.data.length
+	});
 
 	return publishThenRelease(
-		defer,
+		opts.defer,
 		() =>
 			createUploadRows(env, info, cacheId, {
-				narSize: body.length,
+				narSize: opts.narSize,
 				compression: kind,
-				fileSize: stored.file_size ?? data.length,
+				fileSize: stored.file_size ?? opts.data.length,
 				chunkId: stored.id,
 				fresh
 			}),

@@ -107,9 +107,11 @@ import {
 	handleCdcQuery,
 	admitUpload,
 	handleUploadPath,
+	UPLOAD_COMPRESSION_ADVERTISE_HEADER,
 	validateManifest,
 	type CdcManifest
 } from './upload';
+import { uploadCompressionFor } from './compression/config';
 
 type Env = App.Platform['env'];
 
@@ -981,7 +983,12 @@ async function handleGetMissingPaths(
 		JSON.stringify({ missing_paths: filtered.missing, deferred_paths: filtered.deferred }),
 		{
 			status: 200,
-			headers: { 'Content-Type': 'application/json' }
+			headers: {
+				'Content-Type': 'application/json',
+				...(uploadCompressionFor(cache.compression) === 'zstd'
+					? { [UPLOAD_COMPRESSION_ADVERTISE_HEADER]: 'zstd' }
+					: {})
+			}
 		}
 	);
 }

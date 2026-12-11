@@ -158,8 +158,19 @@ describe('attic client compatibility', () => {
 			body: { cache: 'compat', store_path_hashes: hashes }
 		});
 		expect(res.status).toBe(200);
+		expect(res.headers.get('X-Nimbus-Upload-Compression')).toBe('zstd');
 		const body = (await res.json()) as { missing_paths: string[] };
 		expect(new Set(body.missing_paths)).toEqual(new Set(hashes));
+	});
+
+	it('omits zstd upload advertisement for non-zstd caches', async () => {
+		await createCache(env, 'plain', { compression: 'none' });
+		const res = await call('/_api/v1/get-missing-paths', {
+			method: 'POST',
+			body: { cache: 'plain', store_path_hashes: ['a'.repeat(32)] }
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get('X-Nimbus-Upload-Compression')).toBeNull();
 	});
 
 	it('spells the upload result kind the way each client expects', async () => {
