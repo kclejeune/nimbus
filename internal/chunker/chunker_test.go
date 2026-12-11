@@ -104,3 +104,113 @@ func TestGearTable(t *testing.T) {
 		}
 	}
 }
+
+// referenceChunkSizes implements the unoptimized byte-by-byte FastCDC loop as
+// an independent oracle for differential verification.
+func referenceChunkSizes(data []byte) []int {
+	var sizes []int
+	start := 0
+	for start < len(data) {
+		var hash uint32
+		cut := len(data) - start
+		limit := min(MaxChunk, len(data)-start)
+		for i := 0; i < limit; {
+			hash = ((hash << 1) + gear[data[start+i]]) & 0x7fffffff
+			i++
+			if i < MinChunk {
+				continue
+			}
+			mask := uint32(maskL)
+			if i < AvgChunk {
+				mask = maskS
+			}
+			if hash&mask == 0 || i >= MaxChunk {
+				cut = i
+				break
+			}
+		}
+		sizes = append(sizes, cut)
+		start += cut
+	}
+	return sizes
+}
+
+func TestDifferentialAgainstReference(t *testing.T) {
+	// Test multiple seeds and incremental block patterns that straddle
+	// MinChunk-31, MinChunk-1, MinChunk, AvgChunk-1, AvgChunk, and MaxChunk.
+	for _, tc := range []struct {
+		name   string
+		size   int
+		seed   uint32
+		blocks []int
+	}{
+		{"seed1-straddle-min", 36 * 1024 * 1024, 0x12345678, []int{MinChunk - 40, 17, 25, 1, 1024 * 1024}},
+		{"seed2-straddle-avg", 40 * 1024 * 1024, 0xabcdef01, []int{AvgChunk - 3, 2, 2, 2, 65536}},
+		{"seed3-exact-max", 32 * 1024 * 1024, 0x0badc0de, []int{MaxChunk - 1, 1, MaxChunk}},
+		{"zeros", 20 * 1024 * 1024, 0, []int{4096, 131072, 2 * 1024 * 1024}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf []byte
+			if tc.seed == 0 {
+				buf = make([]byte, tc.size)
+			} else {
+				buf = makeBuf(tc.size, tc.seed)
+			}
+			want := referenceChunkSizes(buf)
+			got, _ := collect(t, buf, tc.blocks)
+			if len(got) != len(want) {
+				t.Fatalf("got %d chunks %v, want %d chunks %v", len(got), got, len(want), want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("chunk %d: got %d, want %d", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestAcquireReleaseReuse(t *testing.T) {
+	buf := makeBuf(48*1024*1024, 0xdeadbeef)
+	for range 3 {
+		c := Acquire()
+		var sizes []int
+		if err := c.Push(buf, func(chunk []byte) error {
+			sizes = append(sizes, len(chunk))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Finish(func(chunk []byte) error {
+			sizes = append(sizes, len(chunk))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		Release(c)
+		if len(sizes) != len(goldenSizes) {
+			t.Fatalf("got %v, want %v", sizes, goldenSizes)
+		}
+		for i := range goldenSizes {
+			if sizes[i] != goldenSizes[i] {
+				t.Fatalf("chunk %d: got %d, want %d", i, sizes[i], goldenSizes[i])
+			}
+		}
+	}
+}
+
+func BenchmarkChunker(b *testing.B) {
+	buf := makeBuf(48*1024*1024, 0xdeadbeef)
+	b.SetBytes(int64(len(buf)))
+	b.ReportAllocs()
+	for b.Loop() {
+		c := Acquire()
+		if err := c.Push(buf, func([]byte) error { return nil }); err != nil {
+			b.Fatal(err)
+		}
+		if err := c.Finish(func([]byte) error { return nil }); err != nil {
+			b.Fatal(err)
+		}
+		Release(c)
+	}
+}
