@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -101,18 +102,27 @@ func ResolveValidPathInfos(
 		return nil, nil, nil
 	}
 
-	// Quick local-existence precheck: if any path is missing on disk, skip the
-	// doomed optimistic `nix path-info` call and go straight to SplitValid.
-	allPresent := true
+	// Quick local-existence precheck: only take the optimistic `nix path-info`
+	// fast path when every operand is a clean /nix/store/... path present on
+	// disk. Relative/flake paths (e.g. "./dir") must go through SplitValid so
+	// `nix path-info` cannot interpret them as flake installables.
+	allPresentStorePaths := true
+	const storePrefix = StoreDir + "/"
 	for _, p := range paths {
+		if !strings.HasPrefix(p, storePrefix) ||
+			filepath.Clean(p) != p ||
+			strings.Contains(p, "#") {
+			allPresentStorePaths = false
+			break
+		}
 		if _, statErr := os.Lstat(p); statErr != nil {
-			allPresent = false
+			allPresentStorePaths = false
 			break
 		}
 	}
 
 	var firstErr error
-	if allPresent {
+	if allPresentStorePaths {
 		infos, firstErr = queryPathInfo(ctx, paths, recursive)
 		if firstErr == nil {
 			return infos, nil, nil

@@ -281,15 +281,18 @@ func pollAndPush(
 			lastScanAt.Sub(mtime) >= watchDebounce {
 			return
 		}
+		names, err := storeNames()
+		if err != nil {
+			// Clear cached mtime so a transient read failure never suppresses
+			// subsequent polling ticks.
+			hasMtime = false
+			fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
+			return
+		}
 		if ok {
 			lastMtime, lastScanAt, hasMtime = mtime, now, true
 		} else {
 			hasMtime = false
-		}
-		names, err := storeNames()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
-			return
 		}
 		seenAt := time.Now()
 		for _, name := range names {
@@ -337,26 +340,17 @@ func storeDirModTime() (mtime, checkedAt time.Time, ok bool) {
 }
 
 // watchExitDebounce returns how long watch-exec should wait after the child
-// exits for final store writes and DB registration to settle.
+// exits for final store writes and DB registration to settle. It skips the
+// sleep only when /nix/store was already quiet before the command started and
+// its mtime did not change during execution; otherwise it waits the full
+// debounce window so coarse FS timestamps and fsnotify delivery cannot race.
 func watchExitDebounce(beforeMtime, beforeAt time.Time, beforeOK bool) time.Duration {
-	afterMtime, afterAt, afterOK := storeDirModTime()
-	if !afterOK {
-		return watchDebounce
-	}
-	// If mtime did not change and was already older than watchDebounce before
-	// the command started, coarse FS timestamps cannot hide a write from this
-	// command.
-	if beforeOK && afterMtime.Equal(beforeMtime) && beforeAt.Sub(afterMtime) >= watchDebounce {
+	afterMtime, _, afterOK := storeDirModTime()
+	if beforeOK && afterOK && afterMtime.Equal(beforeMtime) &&
+		beforeAt.Sub(afterMtime) >= watchDebounce {
 		return 0
 	}
-	elapsed := afterAt.Sub(afterMtime)
-	if elapsed < 0 {
-		return watchDebounce
-	}
-	if elapsed >= watchDebounce {
-		return 0
-	}
-	return watchDebounce - elapsed
+	return watchDebounce
 }
 
 // storeNames lists the store directory, skipping the sort and stat work of

@@ -50,17 +50,14 @@ const maxPooledChunkCap = chunker.MaxChunk + 1<<20
 
 var (
 	uploadSlots = make(chan struct{}, chunkUploadJobs)
+	// Process-wide Pass-1 hashing budget so --jobs does not multiply pooled
+	// chunk buffers across concurrent large uploads.
+	hashSlots = make(chan struct{}, chunkHashJobs)
 
 	chunkBufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, 0, chunker.MaxChunk)
 			return &b
-		},
-	}
-
-	smallNarBufPool = sync.Pool{
-		New: func() any {
-			return new(bytes.Buffer)
 		},
 	}
 )
@@ -198,9 +195,6 @@ func (p *Pusher) Push(ctx context.Context, paths []string) error {
 	// foreign-platform were never built locally — but they do fail the exit
 	// code unless SkipInvalid says they are expected.
 	infos, invalid, err := nix.ResolveValidPathInfos(ctx, paths, !p.NoClosure)
-	if err != nil {
-		return err
-	}
 	var invalidErr error
 	if len(invalid) > 0 {
 		level := "warning"
@@ -211,6 +205,9 @@ func (p *Pusher) Push(ctx context.Context, paths []string) error {
 		for _, m := range invalid {
 			fmt.Fprintf(p.errw(), "%s: skipping %s: not valid in the local store\n", level, m)
 		}
+	}
+	if err != nil {
+		return err
 	}
 	if len(infos) == 0 {
 		if invalidErr != nil {
@@ -373,34 +370,28 @@ func (p *Pusher) narInfo(info nix.PathInfo) *api.NarInfo {
 }
 
 // uploadSimple uploads the raw NAR; the server compresses. Small NARs are
-// dumped once into a pooled memory buffer on first admission so transport
-// retries are free and avoid per-path pipe/goroutine overhead. Larger NARs
-// stream through an io.Pipe and re-dump on retry. Each replay restarts the
-// sent count from zero.
+// dumped once into a dedicated, length-capped memory buffer on first admission
+// so transport retries are free and avoid per-path pipe/goroutine overhead
+// without ever recycling memory that net/http may still be reading. Larger
+// NARs stream through an io.Pipe and re-dump on retry. Each replay restarts
+// the sent count from zero.
 func (p *Pusher) uploadSimple(
 	ctx context.Context,
 	info nix.PathInfo,
 	sent func(int64),
 ) (*api.UploadResult, error) {
 	if info.NarSize >= 0 && info.NarSize <= smallNarBufferLimit {
-		buf := smallNarBufPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		defer func() {
-			if buf.Cap() <= smallNarBufferLimit+64*1024 {
-				buf.Reset()
-				smallNarBufPool.Put(buf)
-			}
-		}()
+		var cached []byte
 		var dumped bool
 		var attempt int
 		result, err := p.Client.UploadPath(ctx, p.narInfo(info), func() (io.ReadCloser, error) {
 			if !dumped {
-				if info.NarSize > 0 && buf.Cap() < int(info.NarSize) {
-					buf.Grow(int(info.NarSize))
-				}
-				if err := nix.DumpPath(ctx, buf, info.Path); err != nil {
+				buf := bytes.NewBuffer(make([]byte, 0, int(info.NarSize)))
+				lw := &limitedBufferWriter{buf: buf, limit: info.NarSize}
+				if err := nix.DumpPath(ctx, lw, info.Path); err != nil {
 					return nil, err
 				}
+				cached = buf.Bytes()
 				dumped = true
 			}
 			if attempt > 0 {
@@ -408,7 +399,7 @@ func (p *Pusher) uploadSimple(
 			}
 			attempt++
 			return &countingReader{
-				ReadCloser: io.NopCloser(bytes.NewReader(buf.Bytes())),
+				ReadCloser: io.NopCloser(bytes.NewReader(cached)),
 				sent:       sent,
 			}, nil
 		}, info.NarSize)
@@ -488,6 +479,15 @@ func (p *Pusher) uploadChunked(
 	}
 
 	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			present = info.NarSize
+			for _, desc := range descs {
+				if missing[desc.Hash] {
+					present -= desc.Size
+				}
+			}
+			sent(present)
+		}
 		if err := p.uploadMissingChunks(ctx, info, descs, missing, present, sent); err != nil {
 			return nil, err
 		}
@@ -521,13 +521,12 @@ func (p *Pusher) hashChunks(ctx context.Context, path string) ([]api.ChunkDesc, 
 	hashes := make(map[int]string)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, chunkHashJobs)
 
 	err := p.eachChunk(ctx, path, func(chunk []byte) error {
 		idx := len(descs)
 		descs = append(descs, api.ChunkDesc{Size: int64(len(chunk))})
 		select {
-		case sem <- struct{}{}:
+		case hashSlots <- struct{}{}:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -536,7 +535,7 @@ func (p *Pusher) hashChunks(ctx context.Context, path string) ([]api.ChunkDesc, 
 		wg.Go(func() {
 			defer func() {
 				releaseChunkBuf(buf)
-				<-sem
+				<-hashSlots
 			}()
 			sum := sha256.Sum256(buf)
 			h := hex.EncodeToString(sum[:])
@@ -600,6 +599,14 @@ func (p *Pusher) uploadMissingChunks(
 	uploaded := base
 	queued := make(map[string]bool, len(missing))
 	proofs := make(map[string]string, len(missing))
+	// Credit all duplicate occurrences of a missing chunk hash when its single
+	// content-addressed upload lands so progress reaches NarSize accurately.
+	missingBytesByHash := make(map[string]int64, len(missing))
+	for _, desc := range descs {
+		if missing[desc.Hash] {
+			missingBytesByHash[desc.Hash] += desc.Size
+		}
+	}
 
 	w := &sliceChunkWriter{
 		descs:   descs,
@@ -615,12 +622,11 @@ func (p *Pusher) uploadMissingChunks(
 			}
 			wg.Go(func() {
 				defer func() { <-sem }()
-				dst := acquireChunkBuf(0)
-				compressed := enc.EncodeAll(raw, dst[:0])
-				// Release the raw chunk buffer before the network PUT so peak
-				// memory only holds compressed bytes while waiting on I/O.
+				// Encode into a dedicated slice so net/http never aliases a
+				// pooled buffer if it finishes reading asynchronously. Release
+				// the raw chunk buffer before starting the network PUT.
+				compressed := enc.EncodeAll(raw, nil)
 				releaseChunkBuf(raw)
-				defer releaseChunkBuf(compressed)
 
 				proof, err := p.Client.UploadChunk(uctx, p.Cache, desc.Hash, compressed)
 				if err != nil {
@@ -629,7 +635,7 @@ func (p *Pusher) uploadMissingChunks(
 				}
 				mu.Lock()
 				proofs[desc.Hash] = proof
-				uploaded += desc.Size
+				uploaded += missingBytesByHash[desc.Hash]
 				sent(uploaded)
 				mu.Unlock()
 			})
@@ -743,6 +749,23 @@ func (w *sliceChunkWriter) cleanup() {
 		releaseChunkBuf(w.curBuf)
 		w.curBuf = nil
 	}
+}
+
+// limitedBufferWriter caps in-memory NAR buffering at the registered NarSize
+// so a mismatching or unexpected dump cannot allocate unbounded memory.
+type limitedBufferWriter struct {
+	buf     *bytes.Buffer
+	limit   int64
+	written int64
+}
+
+func (w *limitedBufferWriter) Write(p []byte) (int, error) {
+	if w.written+int64(len(p)) > w.limit {
+		return 0, fmt.Errorf("NAR dump exceeded registered size (%d bytes)", w.limit)
+	}
+	n, err := w.buf.Write(p)
+	w.written += int64(n)
+	return n, err
 }
 
 // progressGranularity spaces countingReader reports: the transport reads in

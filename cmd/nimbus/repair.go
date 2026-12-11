@@ -154,15 +154,14 @@ func (r closureRepair) run(ctx context.Context, dryRun bool) error {
 				results[bi] = localBatchResult{valid: valid, invalid: invalid}
 				mu.Lock()
 				checked += len(batch)
-				done := checked
-				mu.Unlock()
 				p.counted(
-					done,
+					checked,
 					len(paths),
 					"Checked local store: %d/%d dependencies",
-					done,
+					checked,
 					len(paths),
 				)
+				mu.Unlock()
 			})
 		}
 		wg.Wait()

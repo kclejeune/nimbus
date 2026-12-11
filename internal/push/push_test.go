@@ -379,3 +379,14 @@ func TestUploadSimpleBuffersSmallNarAcrossRetry(t *testing.T) {
 		t.Fatalf("unexpected sent events: %v", sentEvents)
 	}
 }
+
+func TestLimitedBufferWriterCapsGrowth(t *testing.T) {
+	var buf bytes.Buffer
+	w := &limitedBufferWriter{buf: &buf, limit: 8}
+	if _, err := w.Write([]byte("12345678")); err != nil {
+		t.Fatalf("exact limit write failed: %v", err)
+	}
+	if _, err := w.Write([]byte("9")); err == nil {
+		t.Fatal("expected error when write exceeds registered NarSize limit")
+	}
+}

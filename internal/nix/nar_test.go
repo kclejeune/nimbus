@@ -162,6 +162,126 @@ func TestDumpPathNativeContextCancellation(t *testing.T) {
 	}
 }
 
+func TestDumpPathNativeCaseHack(t *testing.T) {
+	if _, err := exec.LookPath("nix-store"); err != nil {
+		t.Skip("nix-store not available")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "case-hack")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Foo"), []byte("upper"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(dir, "foo~nix~case~hack~1"),
+		[]byte("lower"),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{false, true} {
+		opt := "false"
+		if enabled {
+			opt = "true"
+		}
+		var got, want bytes.Buffer
+		e := enabled
+		if err := dumpPathNativeWithOptions(context.Background(), &got, dir, info, &e); err != nil {
+			t.Fatalf("use-case-hack=%s native: %v", opt, err)
+		}
+		cmd := exec.Command("nix-store", "--option", "use-case-hack", opt, "--dump", dir)
+		cmd.Stdout = &want
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("use-case-hack=%s nix-store: %v", opt, err)
+		}
+		if !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Fatalf("use-case-hack=%s NAR mismatch (got %d, want %d)", opt, got.Len(), want.Len())
+		}
+	}
+
+	// Verify colliding unhacked names fail when use-case-hack is enabled.
+	collide := filepath.Join(root, "collide")
+	if err := os.MkdirAll(collide, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(collide, "foo"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(collide, "foo~nix~case~hack~1"),
+		[]byte("b"),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	cinfo, err := os.Lstat(collide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := true
+	if err := dumpPathNativeWithOptions(
+		context.Background(),
+		io.Discard,
+		collide,
+		cinfo,
+		&tr,
+	); err == nil {
+		t.Fatal("expected collision error when two entries unhack to the same name")
+	}
+}
+
+func TestDumpPathNativeDepthLimit(t *testing.T) {
+	root := t.TempDir()
+	d := root
+	for range maxNarDepth - 1 {
+		d = filepath.Join(d, "a")
+	}
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dumpPathNative(context.Background(), io.Discard, root, info); err != nil {
+		t.Fatalf("depth %d should succeed: %v", maxNarDepth-1, err)
+	}
+	if err := os.MkdirAll(filepath.Join(d, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := dumpPathNative(context.Background(), io.Discard, root, info); err == nil {
+		t.Fatalf("depth %d should exceed Nix NAR depth limit", maxNarDepth)
+	}
+}
+
+func TestDumpPathNativeUnreadableEmptyRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0o000 permissions")
+	}
+	p := filepath.Join(t.TempDir(), "unreadable")
+	if err := os.WriteFile(p, nil, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
+	info, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dumpPathNative(context.Background(), io.Discard, p, info); err == nil {
+		t.Fatal("expected permission error for unreadable empty root file")
+	}
+}
+
 func BenchmarkDumpPathNative(b *testing.B) {
 	dir := b.TempDir()
 	for i := range 20 {

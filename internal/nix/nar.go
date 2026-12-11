@@ -9,11 +9,20 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
 )
 
-const narIOBufSize = 256 * 1024
+const (
+	narIOBufSize = 256 * 1024
+	// Match Nix's maximum directory recursion depth when dumping a NAR.
+	maxNarDepth    = 64
+	caseHackSuffix = "~nix~case~hack~"
+)
 
 var (
 	narWriterPool = sync.Pool{
@@ -27,7 +36,31 @@ var (
 			return &b
 		},
 	}
+
+	// Lazily query Nix's effective use-case-hack setting at most once per
+	// process, and only if a directory actually contains a case-hacked entry.
+	nixUseCaseHack = sync.OnceValue(detectNixUseCaseHack)
 )
+
+func detectNixUseCaseHack() bool {
+	out, err := exec.Command(
+		"nix",
+		"--extra-experimental-features",
+		"nix-command",
+		"config",
+		"show",
+		"use-case-hack",
+	).Output()
+	if err == nil {
+		switch strings.TrimSpace(string(out)) {
+		case "true":
+			return true
+		case "false":
+			return false
+		}
+	}
+	return runtime.GOOS == "darwin"
+}
 
 var (
 	narZeroPad = [8]byte{}
@@ -61,12 +94,22 @@ func encodeNarString(s string) []byte {
 // dumpPathNative serializes storePath directly in NAR format without spawning
 // `nix-store --dump`. It handles arbitrary filenames (including names starting
 // with "..") in exact byte-lexicographical order and matches Nix's S_IXUSR
-// executable bit semantics.
+// executable bit and use-case-hack semantics.
 func dumpPathNative(
 	ctx context.Context,
 	w io.Writer,
 	storePath string,
 	rootInfo fs.FileInfo,
+) error {
+	return dumpPathNativeWithOptions(ctx, w, storePath, rootInfo, nil)
+}
+
+func dumpPathNativeWithOptions(
+	ctx context.Context,
+	w io.Writer,
+	storePath string,
+	rootInfo fs.FileInfo,
+	useCaseHackOverride *bool,
 ) error {
 	bw := narWriterPool.Get().(*bufio.Writer)
 	bw.Reset(w)
@@ -80,24 +123,33 @@ func dumpPathNative(
 	defer narCopyBufPool.Put(copyBufPtr)
 
 	nw := &narWriter{
-		ctx:     ctx,
-		w:       bw,
-		copyBuf: copyBuf,
+		ctx:                 ctx,
+		w:                   bw,
+		copyBuf:             copyBuf,
+		useCaseHackOverride: useCaseHackOverride,
 	}
 	if err := nw.writeRaw(narMagic); err != nil {
 		return err
 	}
-	if err := nw.dumpNode(storePath, rootInfo); err != nil {
+	if err := nw.dumpNode(storePath, rootInfo, 0); err != nil {
 		return err
 	}
 	return bw.Flush()
 }
 
 type narWriter struct {
-	ctx     context.Context
-	w       *bufio.Writer
-	copyBuf []byte
-	lenBuf  [8]byte
+	ctx                 context.Context
+	w                   *bufio.Writer
+	copyBuf             []byte
+	lenBuf              [8]byte
+	useCaseHackOverride *bool
+}
+
+func (nw *narWriter) useCaseHack() bool {
+	if nw.useCaseHackOverride != nil {
+		return *nw.useCaseHackOverride
+	}
+	return nixUseCaseHack()
 }
 
 func (nw *narWriter) writeRaw(b []byte) error {
@@ -126,7 +178,7 @@ func (nw *narWriter) writeString(s string) error {
 	return nil
 }
 
-func (nw *narWriter) dumpNode(path string, info fs.FileInfo) error {
+func (nw *narWriter) dumpNode(path string, info fs.FileInfo, depth int) error {
 	if err := nw.ctx.Err(); err != nil {
 		return err
 	}
@@ -140,7 +192,7 @@ func (nw *narWriter) dumpNode(path string, info fs.FileInfo) error {
 	mode := info.Mode()
 	switch {
 	case mode.IsRegular():
-		if err := nw.dumpRegular(path, nil, info); err != nil {
+		if err := nw.dumpRegularPath(path); err != nil {
 			return err
 		}
 	case mode&fs.ModeSymlink != 0:
@@ -148,7 +200,7 @@ func (nw *narWriter) dumpNode(path string, info fs.FileInfo) error {
 			return err
 		}
 	case mode.IsDir():
-		if err := nw.dumpDir(path); err != nil {
+		if err := nw.dumpDir(path, depth); err != nil {
 			return err
 		}
 	default:
@@ -158,40 +210,21 @@ func (nw *narWriter) dumpNode(path string, info fs.FileInfo) error {
 	return nw.writeRaw(narClose)
 }
 
-func (nw *narWriter) dumpEntryNode(path string, entry fs.DirEntry) error {
+func (nw *narWriter) dumpEntryNode(path string, entry fs.DirEntry, depth int) error {
 	if err := nw.ctx.Err(); err != nil {
 		return err
 	}
 	modeType := entry.Type()
 	switch {
 	case modeType == 0:
-		// Regular file: open and fstat in one shot instead of lstat + open.
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		info, err := f.Stat()
-		if err != nil {
-			_ = f.Close()
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			_ = f.Close()
-			return fmt.Errorf("file type changed at %s", path)
-		}
+		// Regular file: open with O_NOFOLLOW|O_NONBLOCK and fstat in one shot.
 		if err := nw.writeRaw(narOpen); err != nil {
-			_ = f.Close()
 			return err
 		}
 		if err := nw.writeRaw(narType); err != nil {
-			_ = f.Close()
 			return err
 		}
-		err = nw.dumpRegular(path, f, info)
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
+		if err := nw.dumpRegularPath(path); err != nil {
 			return err
 		}
 		return nw.writeRaw(narClose)
@@ -215,7 +248,7 @@ func (nw *narWriter) dumpEntryNode(path string, entry fs.DirEntry) error {
 		if err := nw.writeRaw(narType); err != nil {
 			return err
 		}
-		if err := nw.dumpDir(path); err != nil {
+		if err := nw.dumpDir(path, depth); err != nil {
 			return err
 		}
 		return nw.writeRaw(narClose)
@@ -226,8 +259,25 @@ func (nw *narWriter) dumpEntryNode(path string, entry fs.DirEntry) error {
 		if err != nil {
 			return err
 		}
-		return nw.dumpNode(path, info)
+		return nw.dumpNode(path, info, depth)
 	}
+}
+
+func (nw *narWriter) dumpRegularPath(path string) error {
+	f, err := openRegularNoFollow(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("file type changed at %s", path)
+	}
+	return nw.dumpRegular(path, f, info)
 }
 
 func (nw *narWriter) dumpRegular(path string, f *os.File, info fs.FileInfo) error {
@@ -255,51 +305,42 @@ func (nw *narWriter) dumpRegular(path string, f *os.File, info fs.FileInfo) erro
 		return err
 	}
 
-	if size > 0 {
-		if f == nil {
-			var err error
-			f, err = os.Open(path)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = f.Close() }()
+	var written int64
+	for written < size {
+		if err := nw.ctx.Err(); err != nil {
+			return err
 		}
-		var written int64
-		for written < size {
-			if err := nw.ctx.Err(); err != nil {
-				return err
+		n, rerr := f.Read(nw.copyBuf)
+		if n > 0 {
+			if written+int64(n) > size {
+				return fmt.Errorf("file %s grew during NAR dump", path)
 			}
-			// Request one extra byte past remaining size when it fits in
-			// copyBuf so a grown file is detected without a second read syscall.
-			n, rerr := f.Read(nw.copyBuf)
-			if n > 0 {
-				if written+int64(n) > size {
-					return fmt.Errorf("file %s grew during NAR dump", path)
-				}
-				if _, werr := nw.w.Write(nw.copyBuf[:n]); werr != nil {
-					return werr
-				}
-				written += int64(n)
+			if _, werr := nw.w.Write(nw.copyBuf[:n]); werr != nil {
+				return werr
 			}
-			if rerr != nil {
-				if errors.Is(rerr, io.EOF) {
-					break
-				}
-				return rerr
-			}
+			written += int64(n)
 		}
-		if written != size {
-			return fmt.Errorf(
-				"file %s truncated during NAR dump (%d/%d bytes)",
-				path,
-				written,
-				size,
-			)
-		}
-		if pad := int((8 - (uint64(size) & 7)) & 7); pad != 0 {
-			if _, err := nw.w.Write(narZeroPad[:pad]); err != nil {
-				return err
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
 			}
+			return rerr
+		}
+	}
+	if written != size {
+		return fmt.Errorf("file %s truncated during NAR dump (%d/%d bytes)", path, written, size)
+	}
+	// Confirm EOF even for zero-byte files or exact copyBuf multiples.
+	var extra [1]byte
+	if n, rerr := f.Read(extra[:]); n > 0 || (rerr != nil && !errors.Is(rerr, io.EOF)) {
+		if n > 0 {
+			return fmt.Errorf("file %s grew during NAR dump", path)
+		}
+		return rerr
+	}
+	if pad := int((8 - (uint64(size) & 7)) & 7); pad != 0 {
+		if _, err := nw.w.Write(narZeroPad[:pad]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -319,7 +360,15 @@ func (nw *narWriter) dumpSymlink(path string) error {
 	return nw.writeString(target)
 }
 
-func (nw *narWriter) dumpDir(path string) error {
+type narDirEntry struct {
+	emitName string
+	entry    fs.DirEntry
+}
+
+func (nw *narWriter) dumpDir(path string, depth int) error {
+	if depth >= maxNarDepth {
+		return fmt.Errorf("directory nesting depth exceeded %d at %s", maxNarDepth, path)
+	}
 	if err := nw.writeRaw(narDirectory); err != nil {
 		return err
 	}
@@ -329,28 +378,72 @@ func (nw *narWriter) dumpDir(path string) error {
 	if err != nil {
 		return err
 	}
+
+	hasCaseHack := false
+	for _, e := range entries {
+		if strings.Contains(e.Name(), caseHackSuffix) {
+			hasCaseHack = true
+			break
+		}
+	}
+
+	if hasCaseHack && nw.useCaseHack() {
+		unhacked := make([]narDirEntry, len(entries))
+		for i, e := range entries {
+			name, _, _ := strings.Cut(e.Name(), caseHackSuffix)
+			unhacked[i] = narDirEntry{emitName: name, entry: e}
+		}
+		slices.SortFunc(unhacked, func(a, b narDirEntry) int {
+			return strings.Compare(a.emitName, b.emitName)
+		})
+		for i := 1; i < len(unhacked); i++ {
+			if unhacked[i].emitName == unhacked[i-1].emitName {
+				return fmt.Errorf(
+					"file name collision between %q and %q in %s",
+					unhacked[i-1].entry.Name(),
+					unhacked[i].entry.Name(),
+					path,
+				)
+			}
+		}
+		for _, item := range unhacked {
+			if err := nw.writeDirEntry(path, item.emitName, item.entry, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	for _, entry := range entries {
-		if err := nw.writeRaw(narEntry); err != nil {
-			return err
-		}
-		if err := nw.writeRaw(narOpen); err != nil {
-			return err
-		}
-		if err := nw.writeRaw(narName); err != nil {
-			return err
-		}
-		if err := nw.writeString(entry.Name()); err != nil {
-			return err
-		}
-		if err := nw.writeRaw(narNode); err != nil {
-			return err
-		}
-		if err := nw.dumpEntryNode(filepath.Join(path, entry.Name()), entry); err != nil {
-			return err
-		}
-		if err := nw.writeRaw(narClose); err != nil {
+		if err := nw.writeDirEntry(path, entry.Name(), entry, depth+1); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (nw *narWriter) writeDirEntry(
+	dirPath, emitName string,
+	entry fs.DirEntry,
+	nextDepth int,
+) error {
+	if err := nw.writeRaw(narEntry); err != nil {
+		return err
+	}
+	if err := nw.writeRaw(narOpen); err != nil {
+		return err
+	}
+	if err := nw.writeRaw(narName); err != nil {
+		return err
+	}
+	if err := nw.writeString(emitName); err != nil {
+		return err
+	}
+	if err := nw.writeRaw(narNode); err != nil {
+		return err
+	}
+	if err := nw.dumpEntryNode(filepath.Join(dirPath, entry.Name()), entry, nextDepth); err != nil {
+		return err
+	}
+	return nw.writeRaw(narClose)
 }
