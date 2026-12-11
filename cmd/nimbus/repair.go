@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -97,28 +98,85 @@ func (r closureRepair) run(ctx context.Context, dryRun bool) error {
 		return nil
 	}
 	var available, unavailable []string
-	// Bound nix-store argv size even for a large repair backlog.
-	for start := 0; start < len(paths); start += repairBatchSize {
-		p.counted(
-			start,
-			len(paths),
-			"Checking local store: %d/%d dependencies",
-			start,
-			len(paths),
-		)
-		valid, invalid, err := r.local(ctx, paths[start:min(start+repairBatchSize, len(paths))])
+	// Bound nix-store argv size even for a large repair backlog while fanning
+	// out independent local validity checks across a small worker pool.
+	const repairLocalConcurrency = 4
+	numBatches := (len(paths) + repairBatchSize - 1) / repairBatchSize
+	if numBatches == 1 {
+		p.counted(0, len(paths), "Checking local store: %d/%d dependencies", 0, len(paths))
+		valid, invalid, err := r.local(ctx, paths)
 		if err != nil {
 			return err
 		}
-		available = append(available, valid...)
-		unavailable = append(unavailable, invalid...)
+		available, unavailable = valid, invalid
 		p.counted(
-			min(start+repairBatchSize, len(paths)),
+			len(paths),
 			len(paths),
 			"Checked local store: %d/%d dependencies",
-			min(start+repairBatchSize, len(paths)),
+			len(paths),
 			len(paths),
 		)
+	} else {
+		type localBatchResult struct {
+			valid   []string
+			invalid []string
+		}
+		results := make([]localBatchResult, numBatches)
+		lctx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var firstErr error
+		checked := 0
+		sem := make(chan struct{}, repairLocalConcurrency)
+		p.counted(0, len(paths), "Checking local store: %d/%d dependencies", 0, len(paths))
+
+	localLoop:
+		for bi := range numBatches {
+			start := bi * repairBatchSize
+			batch := paths[start:min(start+repairBatchSize, len(paths))]
+			select {
+			case sem <- struct{}{}:
+			case <-lctx.Done():
+				break localLoop
+			}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				valid, invalid, err := r.local(lctx, batch)
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				results[bi] = localBatchResult{valid: valid, invalid: invalid}
+				mu.Lock()
+				checked += len(batch)
+				done := checked
+				mu.Unlock()
+				p.counted(
+					done,
+					len(paths),
+					"Checked local store: %d/%d dependencies",
+					done,
+					len(paths),
+				)
+			})
+		}
+		wg.Wait()
+		cancel()
+		if firstErr != nil {
+			return firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, res := range results {
+			available = append(available, res.valid...)
+			unavailable = append(unavailable, res.invalid...)
+		}
 	}
 	p.close()
 	fmt.Fprintf(
@@ -184,16 +242,45 @@ func scanReferences(
 	cache string,
 	p *maintenanceProgress,
 ) (missingPaths, unverifiedPaths []string, err error) {
+	type pageFetch struct {
+		page *api.IntegrityPage
+		err  error
+	}
+
 	after := ""
 	pages, examined, scanned := 0, 0, 0
+	var prefetched <-chan pageFetch
+	var prefetchCancel context.CancelFunc
+	cancelPrefetch := func() {
+		if prefetchCancel != nil {
+			prefetchCancel()
+			prefetchCancel = nil
+		}
+		if prefetched != nil {
+			<-prefetched
+			prefetched = nil
+		}
+	}
+
 	for {
-		p.update(
-			"Scanning reference page %d (%d reference hashes scanned; %d dependencies examined)",
-			pages+1,
-			scanned,
-			examined,
-		)
-		page, err := client.UncoveredReferences(ctx, cache, after)
+		var page *api.IntegrityPage
+		if prefetched != nil {
+			res := <-prefetched
+			prefetched = nil
+			if prefetchCancel != nil {
+				prefetchCancel()
+				prefetchCancel = nil
+			}
+			page, err = res.page, res.err
+		} else {
+			p.update(
+				"Scanning reference page %d (%d reference hashes scanned; %d dependencies examined)",
+				pages+1,
+				scanned,
+				examined,
+			)
+			page, err = client.UncoveredReferences(ctx, cache, after)
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf(
 				"reading closure references (requires a Worker with cache-integrity support): %w",
@@ -210,6 +297,26 @@ func scanReferences(
 			hashes = append(hashes, ref.Hash)
 			byHash[ref.Hash] = ref.StorePath
 		}
+
+		// Validate NextCursor early and pipeline fetching the next page while
+		// CheckReferences verifies upstream coverage for the current page.
+		nextAfter := page.NextCursor
+		if nextAfter != "" {
+			if nextAfter <= after || len(nextAfter) != 32 {
+				return nil, nil, fmt.Errorf("server returned a non-advancing reference cursor")
+			}
+			if len(hashes) > 0 {
+				pctx, cancel := context.WithCancel(ctx)
+				prefetchCancel = cancel
+				ch := make(chan pageFetch, 1)
+				go func(cursor string) {
+					pg, ferr := client.UncoveredReferences(pctx, cache, cursor)
+					ch <- pageFetch{page: pg, err: ferr}
+				}(nextAfter)
+				prefetched = ch
+			}
+		}
+
 		p.update("Verifying upstream coverage: page %d, %d dependencies", pages+1, len(hashes))
 		var status *api.ReferenceStatus
 		if len(hashes) > 0 {
@@ -218,6 +325,7 @@ func scanReferences(
 			status = &api.ReferenceStatus{}
 		}
 		if err != nil {
+			cancelPrefetch()
 			return nil, nil, fmt.Errorf(
 				"verifying reference coverage (requires a Worker with maintenance support): %w",
 				err,
@@ -236,13 +344,11 @@ func scanReferences(
 		pages++
 		scanned += page.ScannedHashes
 		examined += len(hashes)
-		if page.NextCursor == "" {
+		if nextAfter == "" {
+			cancelPrefetch()
 			break
 		}
-		if page.NextCursor <= after || len(page.NextCursor) != 32 {
-			return nil, nil, fmt.Errorf("server returned a non-advancing reference cursor")
-		}
-		after = page.NextCursor
+		after = nextAfter
 	}
 	return missingPaths, unverifiedPaths, nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -381,27 +382,54 @@ their last dependent is removed.`,
 			}
 			// Every path gets its attempt even after a failure, so one bad
 			// argument doesn't strand the rest of a batch removal.
-			failed := 0
-			for _, arg := range args[1:] {
-				hash, err := pathHashArg(arg)
+			const cacheRmConcurrency = 6
+			targets := args[1:]
+			type rmOutcome struct {
+				label  string
+				result *api.DestroyPathResult
+				err    error
+			}
+			outcomes := make([]rmOutcome, len(targets))
+			if len(targets) == 1 {
+				hash, err := pathHashArg(targets[0])
 				if err != nil {
-					failed++
-					fmt.Fprintf(os.Stderr, "❌ %s: %v\n", arg, err)
-					continue
+					outcomes[0] = rmOutcome{label: targets[0], err: err}
+				} else {
+					res, err := client.DestroyPath(cmd.Context(), ref.Cache, hash)
+					outcomes[0] = rmOutcome{label: hash, result: res, err: err}
 				}
-				result, err := client.DestroyPath(cmd.Context(), ref.Cache, hash)
-				if err != nil {
+			} else {
+				var wg sync.WaitGroup
+				sem := make(chan struct{}, cacheRmConcurrency)
+				for i, arg := range targets {
+					hash, err := pathHashArg(arg)
+					if err != nil {
+						outcomes[i] = rmOutcome{label: arg, err: err}
+						continue
+					}
+					sem <- struct{}{}
+					wg.Go(func() {
+						defer func() { <-sem }()
+						res, err := client.DestroyPath(cmd.Context(), ref.Cache, hash)
+						outcomes[i] = rmOutcome{label: hash, result: res, err: err}
+					})
+				}
+				wg.Wait()
+			}
+			failed := 0
+			for _, o := range outcomes {
+				if o.err != nil {
 					failed++
-					fmt.Fprintf(os.Stderr, "❌ %s: %v\n", hash, err)
+					fmt.Fprintf(os.Stderr, "❌ %s: %v\n", o.label, o.err)
 					continue
 				}
 				fmt.Printf(
 					"✅ Removed %s from %q (detached %d, reaped %d)\n",
-					result.Destroyed, ref.Cache, result.Detached, result.Reaped,
+					o.result.Destroyed, ref.Cache, o.result.Detached, o.result.Reaped,
 				)
 			}
 			if failed > 0 {
-				return fmt.Errorf("failed to remove %d of %d paths", failed, len(args)-1)
+				return fmt.Errorf("failed to remove %d of %d paths", failed, len(targets))
 			}
 			return nil
 		},

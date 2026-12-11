@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -129,13 +130,61 @@ func (r closurePurger) run(ctx context.Context, apply bool) error {
 	for i, path := range missing {
 		hashes[i] = nix.HashPart(path)
 	}
+	const (
+		purgePlanBatch       = 100
+		purgePlanConcurrency = 4
+	)
 	var groups []purgeGroup
-	for start := 0; start < len(hashes); start += 100 {
-		planned, err := r.planGroups(ctx, hashes[start:min(start+100, len(hashes))], p)
+	numBatches := (len(hashes) + purgePlanBatch - 1) / purgePlanBatch
+	if numBatches == 1 {
+		planned, err := r.planGroups(ctx, hashes, p)
 		if err != nil {
 			return err
 		}
-		groups = append(groups, planned...)
+		groups = planned
+	} else if numBatches > 1 {
+		batchGroups := make([][]purgeGroup, numBatches)
+		pctx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var firstErr error
+		sem := make(chan struct{}, purgePlanConcurrency)
+
+	planLoop:
+		for bi := range numBatches {
+			start := bi * purgePlanBatch
+			batch := hashes[start:min(start+purgePlanBatch, len(hashes))]
+			select {
+			case sem <- struct{}{}:
+			case <-pctx.Done():
+				break planLoop
+			}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				planned, err := r.planGroups(pctx, batch, p)
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				batchGroups[bi] = planned
+			})
+		}
+		wg.Wait()
+		cancel()
+		if firstErr != nil {
+			return firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, planned := range batchGroups {
+			groups = append(groups, planned...)
+		}
 	}
 	p.close()
 	seen := make(map[int64]bool)

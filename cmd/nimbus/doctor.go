@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -217,7 +218,34 @@ func (d cacheDoctor) check(ctx context.Context, p *maintenanceProgress) doctorRe
 	} else {
 		r.add("token", "info", "Token claims have no expiry; server validation is still required.")
 	}
-	settings, nixErr := d.settings(ctx)
+	p.update("Checking Nix configuration, cache discovery, and permissions")
+	var (
+		settings     *doctorNixSettings
+		nixErr       error
+		info         *api.CacheInfo
+		infoErr      error
+		entries      []api.CacheListEntry
+		listErr      error
+		firstPage    *api.IntegrityPage
+		firstPageErr error
+	)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		settings, nixErr = d.settings(ctx)
+	})
+	wg.Go(func() {
+		info, infoErr = d.client.GetCacheInfo(ctx, d.ref.Cache)
+	})
+	wg.Go(func() {
+		entries, listErr = d.client.ListCaches(ctx)
+	})
+	if d.ref.Server.Token != "" {
+		wg.Go(func() {
+			firstPage, firstPageErr = d.client.UncoveredReferences(ctx, d.ref.Cache, "")
+		})
+	}
+	wg.Wait()
+
 	if nixErr != nil {
 		r.add(
 			"nix",
@@ -228,10 +256,8 @@ func (d cacheDoctor) check(ctx context.Context, p *maintenanceProgress) doctorRe
 	} else {
 		r.add("nix", "ok", "Effective Nix configuration is readable.")
 	}
-	p.update("Checking cache discovery and permissions")
-	info, err := d.client.GetCacheInfo(ctx, d.ref.Cache)
-	if err != nil {
-		d.apiFailure(&r, "cache", err, login)
+	if infoErr != nil {
+		d.apiFailure(&r, "cache", infoErr, login)
 	} else {
 		r.add("cache", "ok", "Cache discovery is reachable and readable.")
 		if info.StoreDir != nix.StoreDir {
@@ -246,9 +272,8 @@ func (d cacheDoctor) check(ctx context.Context, p *maintenanceProgress) doctorRe
 			d.checkNix(&r, settings, info, use)
 		}
 	}
-	entries, err := d.client.ListCaches(ctx)
-	if err != nil {
-		d.apiFailure(&r, "permissions", err, login)
+	if listErr != nil {
+		d.apiFailure(&r, "permissions", listErr, login)
 	} else {
 		found := false
 		for _, entry := range entries {
@@ -286,10 +311,15 @@ func (d cacheDoctor) check(ctx context.Context, p *maintenanceProgress) doctorRe
 		return r
 	}
 	var page *api.IntegrityPage
+	var err error
 	after := ""
 	for window := 1; ; window++ {
-		p.update("Reading GC-recorded closure warnings (scan window %d)", window)
-		page, err = d.client.UncoveredReferences(ctx, d.ref.Cache, after)
+		if window == 1 {
+			page, err = firstPage, firstPageErr
+		} else {
+			p.update("Reading GC-recorded closure warnings (scan window %d)", window)
+			page, err = d.client.UncoveredReferences(ctx, d.ref.Cache, after)
+		}
 		if err != nil {
 			d.apiFailure(&r, "closures", err, login)
 			return r

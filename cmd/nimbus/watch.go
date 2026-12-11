@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -112,15 +111,20 @@ while COMMAND is still running.`,
 				return err
 			}
 
+			beforeMtime, beforeAt, beforeOK := storeDirModTime()
+
 			child := exec.CommandContext(cmd.Context(), args[1], args[2:]...)
 			child.Stdin = os.Stdin
 			child.Stdout = os.Stdout
 			child.Stderr = os.Stderr
 			runErr := child.Run()
 
-			// Give fsnotify one debounce window to deliver events for the
-			// command's final store writes, then flush.
-			time.Sleep(watchDebounce)
+			// Give fsnotify / Nix registration at most one debounce window
+			// since the store directory last changed; skip the sleep completely
+			// when /nix/store did not change or already settled before exit.
+			if wait := watchExitDebounce(beforeMtime, beforeAt, beforeOK); wait > 0 {
+				time.Sleep(wait)
+			}
 			close(stop)
 			if err := <-done; err != nil {
 				if runErr == nil {
@@ -253,6 +257,10 @@ func pollAndPush(
 	batchIdle time.Duration,
 	ready chan<- struct{},
 ) error {
+	// Snapshot mtime and wall time before reading the directory so any entry
+	// created during Readdirnames — or in the same coarse FS timestamp tick —
+	// is guaranteed to be seen by at least one scan after the mtime stabilizes.
+	lastMtime, lastScanAt, hasMtime := storeDirModTime()
 	names, err := storeNames()
 	if err != nil {
 		return err
@@ -267,20 +275,31 @@ func pollAndPush(
 
 	pending := map[string]time.Time{}
 	lastActivity := time.Now()
-	scan := func() {
+	scan := func(force bool) {
+		mtime, now, ok := storeDirModTime()
+		if !force && ok && hasMtime && mtime.Equal(lastMtime) &&
+			lastScanAt.Sub(mtime) >= watchDebounce {
+			return
+		}
+		if ok {
+			lastMtime, lastScanAt, hasMtime = mtime, now, true
+		} else {
+			hasMtime = false
+		}
 		names, err := storeNames()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
 			return
 		}
+		seenAt := time.Now()
 		for _, name := range names {
 			if _, seen := known[name]; seen {
 				continue
 			}
 			known[name] = struct{}{}
 			if !ignoredStoreName(name) {
-				pending[filepath.Join(nix.StoreDir, name)] = time.Now()
-				lastActivity = time.Now()
+				pending[filepath.Join(nix.StoreDir, name)] = seenAt
+				lastActivity = seenAt
 			}
 		}
 	}
@@ -293,10 +312,10 @@ func pollAndPush(
 		case <-ctx.Done():
 			return nil
 		case <-stop:
-			scan()
+			scan(true)
 			return flushPending(ctx, pusher, pending, batch)
 		case <-ticker.C:
-			scan()
+			scan(false)
 			if batch {
 				if batchIdle > 0 && len(pending) > 0 && time.Since(lastActivity) >= batchIdle {
 					pushSettled(ctx, pusher, pending)
@@ -306,6 +325,38 @@ func pollAndPush(
 			pushSettled(ctx, pusher, pending)
 		}
 	}
+}
+
+func storeDirModTime() (mtime, checkedAt time.Time, ok bool) {
+	checkedAt = time.Now()
+	st, err := os.Stat(nix.StoreDir)
+	if err != nil {
+		return time.Time{}, checkedAt, false
+	}
+	return st.ModTime(), checkedAt, true
+}
+
+// watchExitDebounce returns how long watch-exec should wait after the child
+// exits for final store writes and DB registration to settle.
+func watchExitDebounce(beforeMtime, beforeAt time.Time, beforeOK bool) time.Duration {
+	afterMtime, afterAt, afterOK := storeDirModTime()
+	if !afterOK {
+		return watchDebounce
+	}
+	// If mtime did not change and was already older than watchDebounce before
+	// the command started, coarse FS timestamps cannot hide a write from this
+	// command.
+	if beforeOK && afterMtime.Equal(beforeMtime) && beforeAt.Sub(afterMtime) >= watchDebounce {
+		return 0
+	}
+	elapsed := afterAt.Sub(afterMtime)
+	if elapsed < 0 {
+		return watchDebounce
+	}
+	if elapsed >= watchDebounce {
+		return 0
+	}
+	return watchDebounce - elapsed
 }
 
 // storeNames lists the store directory, skipping the sort and stat work of
@@ -369,13 +420,31 @@ func flushPending(
 	return err
 }
 
-// storeNameRE is nix's base32 hash prefix; anything else in the store
-// directory (tmp-* build dirs, .links, lock files) is not a store path and
-// would make `nix-store --check-validity` fail the whole flush batch.
-var storeNameRE = regexp.MustCompile(`^[0-9a-df-np-sv-z]{32}-`)
+// nixBase32Table marks characters valid in Nix's 32-char base32 store hash
+// prefix (0-9a-df-np-sv-z). Anything else in the store directory (tmp-* build
+// dirs, .links, lock files) is not a store path and would make
+// `nix-store --check-validity` fail the whole flush batch.
+var nixBase32Table = func() (t [256]bool) {
+	for i := range len("0123456789abcdfghijklmnpqrsvwxyz") {
+		t["0123456789abcdfghijklmnpqrsvwxyz"[i]] = true
+	}
+	return t
+}()
+
+func hasStoreHashPrefix(name string) bool {
+	if len(name) < 33 || name[32] != '-' {
+		return false
+	}
+	for i := range 32 {
+		if !nixBase32Table[name[i]] {
+			return false
+		}
+	}
+	return true
+}
 
 func ignoredStoreName(name string) bool {
-	return !storeNameRE.MatchString(name) ||
+	return !hasStoreHashPrefix(name) ||
 		strings.HasSuffix(name, ".drv") ||
 		// Nix creates Linux build sandboxes beside their derivations; these
 		// directories are never registered as valid store paths.
