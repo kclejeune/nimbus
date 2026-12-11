@@ -7,20 +7,23 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 const StoreDir = "/nix/store"
 
 // Bound argv size for nix / nix-store invocations on large --stdin pushes.
-const nixArgBatchSize = 500
+// Store paths run ~60-100 bytes, so a batch stays near 200 KiB of argv —
+// well under macOS's 1 MiB ARG_MAX — while keeping batches large: each
+// recursive `nix path-info` batch re-walks the closure it shares with the rest.
+const nixArgBatchSize = 2048
 
 // PathInfo is the metadata needed to upload one store path.
 type PathInfo struct {
@@ -58,8 +61,7 @@ func SplitValid(ctx context.Context, paths []string) (valid, invalid []string, e
 		return nil, nil, nil
 	}
 	invalidSet := make(map[string]bool)
-	for start := 0; start < len(paths); start += nixArgBatchSize {
-		batch := paths[start:min(start+nixArgBatchSize, len(paths))]
+	for batch := range slices.Chunk(paths, nixArgBatchSize) {
 		args := append([]string{"--check-validity", "--print-invalid"}, batch...)
 		cmd := exec.CommandContext(ctx, "nix-store", args...)
 		out, err := cmd.Output()
@@ -151,8 +153,6 @@ func ResolveValidPathInfos(
 	return infos, invalid, nil
 }
 
-var errInvalidStorePath = errors.New("path is not valid in the local store")
-
 // rawPathInfo tolerates both `nix path-info --json` output shapes: an array
 // of objects with a "path" field (older) or an object keyed by path (newer).
 type rawPathInfo struct {
@@ -166,16 +166,6 @@ type rawPathInfo struct {
 	Valid      *bool    `json:"valid"`
 }
 
-// ClosurePathInfo returns metadata for the full closure of the given paths.
-func ClosurePathInfo(ctx context.Context, paths []string) ([]PathInfo, error) {
-	return queryPathInfo(ctx, paths, true)
-}
-
-// PathInfoFor returns metadata for exactly the given paths (no closure).
-func PathInfoFor(ctx context.Context, paths []string) ([]PathInfo, error) {
-	return queryPathInfo(ctx, paths, false)
-}
-
 func queryPathInfo(ctx context.Context, paths []string, recursive bool) ([]PathInfo, error) {
 	if len(paths) == 0 {
 		return nil, nil
@@ -185,8 +175,7 @@ func queryPathInfo(ctx context.Context, paths []string, recursive bool) ([]PathI
 	}
 	seen := make(map[string]struct{}, len(paths))
 	var merged []PathInfo
-	for start := 0; start < len(paths); start += nixArgBatchSize {
-		batch := paths[start:min(start+nixArgBatchSize, len(paths))]
+	for batch := range slices.Chunk(paths, nixArgBatchSize) {
 		infos, err := queryPathInfoBatch(ctx, batch, recursive)
 		if err != nil {
 			return nil, err
@@ -226,7 +215,7 @@ func queryPathInfoBatch(ctx context.Context, paths []string, recursive bool) ([]
 	infos := make([]PathInfo, 0, len(raws))
 	for _, raw := range raws {
 		if raw.Valid != nil && !*raw.Valid {
-			return nil, fmt.Errorf("%w: %s", errInvalidStorePath, raw.Path)
+			return nil, fmt.Errorf("path is not valid in the local store: %s", raw.Path)
 		}
 		narHash, err := normalizeNarHash(raw.NarHash)
 		if err != nil {
@@ -333,6 +322,28 @@ func normalizeNarHash(hash string) (string, error) {
 }
 
 const nixBase32Alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
+
+// nixBase32Table marks the bytes of nixBase32Alphabet for HasHashPrefix.
+var nixBase32Table = func() (t [256]bool) {
+	for i := range len(nixBase32Alphabet) {
+		t[nixBase32Alphabet[i]] = true
+	}
+	return t
+}()
+
+// HasHashPrefix reports whether a store directory entry name starts with a
+// 32-character Nix base32 hash and a dash, as every store path's does.
+func HasHashPrefix(name string) bool {
+	if len(name) < 33 || name[32] != '-' {
+		return false
+	}
+	for i := range 32 {
+		if !nixBase32Table[name[i]] {
+			return false
+		}
+	}
+	return true
+}
 
 // decodeNixBase32 reverses Nix's base32: digits are emitted most-significant
 // first over the little-endian byte string.

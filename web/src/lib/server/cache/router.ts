@@ -111,7 +111,7 @@ import {
 	validateManifest,
 	type CdcManifest
 } from './upload';
-import { uploadCompressionFor } from './compression/config';
+import { acceptsClientZstd } from './compression/config';
 
 type Env = App.Platform['env'];
 
@@ -985,7 +985,7 @@ async function handleGetMissingPaths(
 			status: 200,
 			headers: {
 				'Content-Type': 'application/json',
-				...(uploadCompressionFor(cache.compression) === 'zstd'
+				...(acceptsClientZstd(cache.compression)
 					? { [UPLOAD_COMPRESSION_ADVERTISE_HEADER]: 'zstd' }
 					: {})
 			}

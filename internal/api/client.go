@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kclejeune/nimbus/internal/fanout"
 )
 
 type Client struct {
@@ -139,7 +141,7 @@ func (c *Client) do(req *http.Request) (*http.Response, int, error) {
 				return nil, attempt, err
 			}
 		}
-		if (attempt > 1 || (attempt == 1 && hasLazyBody(req))) && req.GetBody != nil {
+		if req.GetBody != nil && (attempt > 1 || hasLazyBody(req)) {
 			body, err := req.GetBody()
 			if err != nil {
 				if upload {
@@ -324,26 +326,39 @@ func decodeOrError(res *http.Response, out any, attempts int) error {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body, out any) error {
+	_, err := c.doJSONHeader(ctx, method, path, body, out)
+	return err
+}
+
+// doJSONHeader is doJSON for callers that also need the response headers.
+func (c *Client) doJSONHeader(
+	ctx context.Context,
+	method, path string,
+	body, out any,
+) (http.Header, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		reader = bytes.NewReader(data)
 	}
 	req, err := c.newRequest(ctx, method, path, reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	res, attempts, err := c.do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return decodeOrError(res, out, attempts)
+	if err := decodeOrError(res, out, attempts); err != nil {
+		return nil, err
+	}
+	return res.Header, nil
 }
 
 // CacheInfo is the public cache discovery document (attic-cache-info).
@@ -421,35 +436,24 @@ func (c *Client) queryMissingPaths(
 	if ignoreUpstreamFilter {
 		body["ignore_upstream_cache_filter"] = true
 	}
-	data, err := json.Marshal(body)
-	if err != nil {
-		return nil, nil, err
-	}
-	req, err := c.newRequest(
-		withReplay(ctx),
-		http.MethodPost,
-		"/_api/v1/get-missing-paths",
-		bytes.NewReader(data),
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, attempts, err := c.do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	zstdSupported := strings.EqualFold(
-		strings.TrimSpace(res.Header.Get("X-Nimbus-Upload-Compression")),
-		"zstd",
-	)
 	var out struct {
 		MissingPaths  []string `json:"missing_paths"`
 		DeferredPaths []string `json:"deferred_paths"`
 	}
-	if err := decodeOrError(res, &out, attempts); err != nil {
+	header, err := c.doJSONHeader(
+		withReplay(ctx),
+		http.MethodPost,
+		"/_api/v1/get-missing-paths",
+		body,
+		&out,
+	)
+	if err != nil {
 		return nil, nil, err
 	}
+	zstdSupported := strings.EqualFold(
+		strings.TrimSpace(header.Get("X-Nimbus-Upload-Compression")),
+		"zstd",
+	)
 	c.setZstdUpload(cache, zstdSupported)
 	return out.MissingPaths, out.DeferredPaths, nil
 }
@@ -972,64 +976,25 @@ func (c *Client) CheckReferences(
 	result := &ReferenceStatus{}
 	endpoint := "/_api/v1/cache-integrity/" + url.PathEscape(cache) + "/check"
 	for round := 0; len(hashes) > 0; round++ {
-		numBatches := (len(hashes) + checkReferencesBatch - 1) / checkReferencesBatch
-		pages := make([]ReferenceStatus, numBatches)
-
-		if numBatches == 1 {
-			if err := c.doJSON(
-				withReplay(ctx),
-				http.MethodPost,
-				endpoint,
-				map[string]any{"hashes": hashes},
-				&pages[0],
-			); err != nil {
-				return nil, err
-			}
-		} else {
-			bctx, cancel := context.WithCancel(ctx)
-			var wg sync.WaitGroup
-			var mu sync.Mutex
-			var firstErr error
-			sem := make(chan struct{}, checkReferencesConcurrency)
-
-		batchLoop:
-			for bi := range numBatches {
-				start := bi * checkReferencesBatch
-				batch := hashes[start:min(start+checkReferencesBatch, len(hashes))]
-				select {
-				case sem <- struct{}{}:
-				case <-bctx.Done():
-					break batchLoop
-				}
-				wg.Go(func() {
-					defer func() { <-sem }()
-					var page ReferenceStatus
-					if err := c.doJSON(
-						withReplay(bctx),
-						http.MethodPost,
-						endpoint,
-						map[string]any{"hashes": batch},
-						&page,
-					); err != nil {
-						mu.Lock()
-						if firstErr == nil {
-							firstErr = err
-							cancel()
-						}
-						mu.Unlock()
-						return
-					}
-					pages[bi] = page
-				})
-			}
-			wg.Wait()
-			cancel()
-			if firstErr != nil {
-				return nil, firstErr
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+		pages, err := fanout.Batches(
+			ctx,
+			len(hashes),
+			checkReferencesBatch,
+			checkReferencesConcurrency,
+			func(ctx context.Context, start, end int) (ReferenceStatus, error) {
+				var page ReferenceStatus
+				err := c.doJSON(
+					withReplay(ctx),
+					http.MethodPost,
+					endpoint,
+					map[string]any{"hashes": hashes[start:end]},
+					&page,
+				)
+				return page, err
+			},
+		)
+		if err != nil {
+			return nil, err
 		}
 
 		var deferred []string

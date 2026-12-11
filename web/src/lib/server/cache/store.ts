@@ -25,7 +25,12 @@ import {
 	FILLED_AT_HEADER
 } from './metadata';
 import { errorResponse, withVisibility } from '../attic/http';
-import { addNarInfoSignature, buildNarInfo, buildNarInfoWithStatus } from '../attic/narinfo';
+import {
+	addNarInfoSignature,
+	buildNarInfo,
+	buildNarInfoWithStatus,
+	compressionExtension
+} from '../attic/narinfo';
 import { absoluteNarinfoUrl } from '../attic/nar-url';
 import { extractPublicKey } from '../attic/signing';
 import { hedgedReplicaRead } from './read-hedge';
@@ -226,6 +231,22 @@ export function proxyNarinfoUrl(
 	return url;
 }
 
+/** Map a NAR URL's trailing extension to its canonical codec name, or
+ * undefined for a bare `.nar` (or unknown alias). Keeping a closed set of 4
+ * codec suffixes prevents cache-key busting while keeping multi-codec NARs
+ * (e.g. `.nar.zst` vs `.nar.gz`) distinct in both edge cache and D1 lookup. */
+export function narExtensionCompression(filename: string): string | undefined {
+	if (filename.endsWith('.zst') || filename.endsWith('.zstd')) return 'zstd';
+	if (filename.endsWith('.gz') || filename.endsWith('.gzip')) return 'gzip';
+	if (filename.endsWith('.xz')) return 'xz';
+	if (filename.endsWith('.br')) return 'brotli';
+	return undefined;
+}
+
+function canonicalNarSuffix(filename: string): string {
+	return `.nar${compressionExtension(narExtensionCompression(filename) ?? '')}`;
+}
+
 /**
  * NAR URL as the gateway keys it for the edge cache, derived from the client
  * request so a store miss lands on the same origin.
@@ -257,33 +278,6 @@ export function proxyNarinfoUrl(
  * would let a client mint unlimited distinct edge keys for the same NAR, each
  * a full D1+R2 miss.
  */
-/** Map a NAR URL's trailing extension to its canonical codec name, or
- * undefined for a bare `.nar` (or unknown alias). Keeping a closed set of 4
- * codec suffixes prevents cache-key busting while keeping multi-codec NARs
- * (e.g. `.nar.zst` vs `.nar.gz`) distinct in both edge cache and D1 lookup. */
-export function narExtensionCompression(filename: string): string | undefined {
-	if (filename.endsWith('.zst') || filename.endsWith('.zstd')) return 'zstd';
-	if (filename.endsWith('.gz') || filename.endsWith('.gzip')) return 'gzip';
-	if (filename.endsWith('.xz')) return 'xz';
-	if (filename.endsWith('.br')) return 'brotli';
-	return undefined;
-}
-
-function canonicalNarSuffix(compression: string | undefined): string {
-	switch (compression) {
-		case 'zstd':
-			return '.nar.zst';
-		case 'gzip':
-			return '.nar.gz';
-		case 'xz':
-			return '.nar.xz';
-		case 'brotli':
-			return '.nar.br';
-		default:
-			return '.nar';
-	}
-}
-
 export function narStoreUrl(
 	request: Request,
 	cache: { id: number; is_public: number },
@@ -293,7 +287,7 @@ export function narStoreUrl(
 	// Fold arbitrary mid-name aliases (e.g. `<hash>.random.nar.zst`) while
 	// preserving the canonical codec extension so multi-codec public NARs do
 	// not collide on one edge entry.
-	const canonical = `${filename.split('.')[0]}${canonicalNarSuffix(narExtensionCompression(filename))}`;
+	const canonical = `${filename.split('.')[0]}${canonicalNarSuffix(filename)}`;
 	url.pathname =
 		cache.is_public === 1 ? `/_nar_v2/${canonical}` : `/_nar_scoped_v2/${cache.id}/${canonical}`;
 	url.search = '';

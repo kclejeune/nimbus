@@ -5,11 +5,12 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
-	"sync"
+	"slices"
 
 	"github.com/spf13/cobra"
 
 	"github.com/kclejeune/nimbus/internal/api"
+	"github.com/kclejeune/nimbus/internal/fanout"
 	"github.com/kclejeune/nimbus/internal/nix"
 )
 
@@ -134,58 +135,19 @@ func (r closurePurger) run(ctx context.Context, apply bool) error {
 		purgePlanBatch       = 100
 		purgePlanConcurrency = 4
 	)
-	var groups []purgeGroup
-	numBatches := (len(hashes) + purgePlanBatch - 1) / purgePlanBatch
-	if numBatches == 1 {
-		planned, err := r.planGroups(ctx, hashes, p)
-		if err != nil {
-			return err
-		}
-		groups = planned
-	} else if numBatches > 1 {
-		batchGroups := make([][]purgeGroup, numBatches)
-		pctx, cancel := context.WithCancel(ctx)
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		var firstErr error
-		sem := make(chan struct{}, purgePlanConcurrency)
-
-	planLoop:
-		for bi := range numBatches {
-			start := bi * purgePlanBatch
-			batch := hashes[start:min(start+purgePlanBatch, len(hashes))]
-			select {
-			case sem <- struct{}{}:
-			case <-pctx.Done():
-				break planLoop
-			}
-			wg.Go(func() {
-				defer func() { <-sem }()
-				planned, err := r.planGroups(pctx, batch, p)
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-						cancel()
-					}
-					mu.Unlock()
-					return
-				}
-				batchGroups[bi] = planned
-			})
-		}
-		wg.Wait()
-		cancel()
-		if firstErr != nil {
-			return firstErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		for _, planned := range batchGroups {
-			groups = append(groups, planned...)
-		}
+	batches, err := fanout.Batches(
+		ctx,
+		len(hashes),
+		purgePlanBatch,
+		purgePlanConcurrency,
+		func(ctx context.Context, start, end int) ([]purgeGroup, error) {
+			return r.planGroups(ctx, hashes[start:end], p)
+		},
+	)
+	if err != nil {
+		return err
 	}
+	groups := slices.Concat(batches...)
 	p.close()
 	seen := make(map[int64]bool)
 	removable, blocked := 0, 0

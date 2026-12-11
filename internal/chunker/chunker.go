@@ -37,12 +37,10 @@ var chunkerPool = sync.Pool{
 // Acquire returns a reset Chunker from the pool. Return it with Release once
 // done; callers must not retain slices emitted by Push/Finish after Release.
 func Acquire() *Chunker {
-	c := chunkerPool.Get().(*Chunker)
-	c.Reset()
-	return c
+	return chunkerPool.Get().(*Chunker)
 }
 
-// Release returns a Chunker to the pool.
+// Release resets a Chunker and returns it to the pool.
 func Release(c *Chunker) {
 	if c == nil {
 		return

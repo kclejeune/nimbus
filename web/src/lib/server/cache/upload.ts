@@ -27,6 +27,7 @@ import {
 	zstdDecompressWith,
 	type CompressionKind
 } from './compression';
+import { acceptsClientZstd } from './compression/config';
 import { countRetry, measure, uploadShape } from './latency';
 import { withSpan } from './tracing';
 import { prefetchInOrder } from './prefetch';
@@ -172,15 +173,21 @@ function uploadReservation(weight: number, prefetched = false): UploadAdmission 
 	return release;
 }
 
-/** Admit a NAR-carrying request against the isolate's upload memory, or
- * throw a retryable AdmissionError. Returns the release. A chunk PUT is
- * charged a full slot: its compressed length does not bound its
- * decompressed size. */
 /** Below 64 MiB, client-side CDC (zstd) is only allowed for zstd caches so
  * switching a cache to gzip or none after discovery falls back cleanly to the
  * raw upload path instead of publishing zstd bytes. */
 const LEGACY_CDC_MIN_SIZE = 64 * 1024 * 1024;
 
+function rejectSmallCdcForNonZstd(narSize: number, compression: string): Response | null {
+	return narSize < LEGACY_CDC_MIN_SIZE && !acceptsClientZstd(compression)
+		? errorResponse(405, 'Chunked zstd upload below 64 MiB requires a zstd cache')
+		: null;
+}
+
+/** Admit a NAR-carrying request against the isolate's upload memory, or
+ * throw a retryable AdmissionError. Returns the release. A chunk PUT is
+ * charged a full slot: its compressed length does not bound its
+ * decompressed size. */
 export async function admitUpload(
 	request: Request,
 	route: 'path' | 'chunk'
@@ -966,78 +973,52 @@ async function handlePrecompressedUpload(
 	admission: UploadAdmission | null | undefined,
 	defer: Defer | undefined
 ): Promise<{ response: Response; narSize: number }> {
-	const releaseExisting = async () => {
-		if (existing) await db.releaseNarLock(env.ATTIC_DB, existing.id).catch(() => {});
-	};
-
-	if (declared != null && declared > MAX_PRECOMPRESSED_BODY_SIZE) {
-		await narBody?.cancel().catch(() => {});
-		await releaseExisting();
-		return {
-			response: errorResponse(413, 'Pre-compressed NAR exceeds single-chunk limit'),
-			narSize: 0
-		};
-	}
-	if (!narBody) {
-		await releaseExisting();
-		return { response: errorResponse(400, 'Missing request body'), narSize: 0 };
-	}
-
-	let compressed: Uint8Array | null;
-	const readLimit = declared != null ? declared : MAX_PRECOMPRESSED_BODY_SIZE;
-	try {
-		compressed = await readAll(narBody, readLimit, declared ?? undefined);
-	} catch (e) {
-		await releaseExisting();
-		throw e;
-	}
-	if (!compressed) {
-		await releaseExisting();
-		return {
-			response:
-				declared != null
-					? errorResponse(400, 'Body exceeds declared Content-Length')
-					: errorResponse(413, 'Pre-compressed NAR exceeds single-chunk limit'),
-			narSize: 0
-		};
-	}
-	if (compressed.length === 0) {
-		await releaseExisting();
-		return { response: errorResponse(400, 'Empty request body'), narSize: 0 };
-	}
-	if (declared != null && compressed.length !== declared) {
-		await releaseExisting();
-		return {
-			response: errorResponse(400, 'Body shorter than declared Content-Length'),
-			narSize: 0
-		};
-	}
-
-	const expectedHash = stripSha256(info.nar_hash);
-	const needRawCopy = !existing && kind !== 'zstd';
+	const rejected = (status: number, message: string) => ({
+		response: errorResponse(status, message),
+		narSize: 0
+	});
+	// Every exit before finishDeduplicated takes ownership of the dedup lock
+	// must release it, whether by early return or throw.
+	let lockHandedOff = false;
 	let verified: { narSize: number; rawCopy: Uint8Array | null } | Response;
+	let compressed: Uint8Array | null;
 	try {
-		await initZstd();
-		verified = await withWasmSlot(async () => {
-			try {
-				return await zstdDecompressWith(compressed!, MAX_PRECOMPRESSED_NAR_SIZE, async (raw) => {
-					const actual = toHex(await crypto.subtle.digest('SHA-256', raw as BufferSource));
-					if (actual !== expectedHash) {
-						return errorResponse(400, `NAR hash mismatch: expected ${expectedHash}, got ${actual}`);
-					}
-					return { narSize: raw.length, rawCopy: needRawCopy ? raw.slice() : null };
-				});
-			} catch (e) {
-				return errorResponse(400, `Invalid zstd NAR: ${e}`);
-			}
-		});
-	} catch (e) {
-		await releaseExisting();
-		throw e;
-	}
-	if (verified instanceof Response) {
-		await releaseExisting();
-		return { response: verified, narSize: 0 };
+		if (declared != null && declared > MAX_PRECOMPRESSED_BODY_SIZE) {
+			await narBody?.cancel().catch(() => {});
+			return rejected(413, 'Pre-compressed NAR exceeds single-chunk limit');
+		}
+		if (!narBody) return rejected(400, 'Missing request body');
+
+		compressed = await readAll(
+			narBody,
+			declared ?? MAX_PRECOMPRESSED_BODY_SIZE,
+			declared ?? undefined
+		);
+		if (!compressed) {
+			return declared != null
+				? rejected(400, 'Body exceeds declared Content-Length')
+				: rejected(413, 'Pre-compressed NAR exceeds single-chunk limit');
+		}
+		if (compressed.length === 0) return rejected(400, 'Empty request body');
+		if (declared != null && compressed.length !== declared) {
+			return rejected(400, 'Body shorter than declared Content-Length');
+		}
+
+		const needRawCopy = !existing && kind !== 'zstd';
+		verified = await verifyZstdFrame(
+			compressed,
+			MAX_PRECOMPRESSED_NAR_SIZE,
+			stripSha256(info.nar_hash),
+			'NAR',
+			undefined,
+			(raw) => ({ narSize: raw.length, rawCopy: needRawCopy ? raw.slice() : null })
+		);
+		if (verified instanceof Response) return { response: verified, narSize: 0 };
+		lockHandedOff = true;
+	} finally {
+		if (existing && !lockHandedOff) {
+			await db.releaseNarLock(env.ATTIC_DB, existing.id).catch(() => {});
+		}
 	}
 
 	if (existing) {
@@ -1368,9 +1349,8 @@ export async function handleCdcQuery(
 	if (!cache) return errorResponse(404, `Cache not found: ${info.cache}`);
 	const invalidStore = validateStoreDirectory(info, cache.store_dir);
 	if (invalidStore) return invalidStore;
-	if (body.nar_size < LEGACY_CDC_MIN_SIZE && uploadCompressionFor(cache.compression) !== 'zstd') {
-		return errorResponse(405, 'Chunked zstd upload below 64 MiB requires a zstd cache');
-	}
+	const smallCdc = rejectSmallCdcForNonZstd(body.nar_size, cache.compression);
+	if (smallCdc) return smallCdc;
 
 	if (
 		await db.hasAttachedNar(
@@ -1433,19 +1413,40 @@ async function verifyChunk(
 	);
 	if (!compressed) return errorResponse(413, 'Compressed chunk too large');
 	if (compressed.length === 0) return errorResponse(400, 'Empty chunk body');
+	return verifyZstdFrame(compressed, CDC_MAX_CHUNK, hash, 'chunk', ctx, (raw) => ({
+		compressed,
+		rawLength: raw.length
+	}));
+}
+
+/** Decompress a client zstd frame zero-copy inside the single WASM slot and
+ * check SHA-256(raw) against expectedHash. onMatch sees the raw bytes while
+ * the slot is held; a hash mismatch or bad frame becomes a 400. */
+async function verifyZstdFrame<T>(
+	compressed: Uint8Array,
+	maxRawSize: number,
+	expectedHash: string,
+	kind: 'chunk' | 'NAR',
+	ctx: ExecutionContext | undefined,
+	onMatch: (raw: Uint8Array) => T
+): Promise<T | Response> {
+	const label = kind === 'chunk' ? 'Chunk' : 'NAR';
 	await initZstd();
 	return withWasmSlot(() =>
-		withSpan(ctx, 'upload chunk verify', async () => {
+		withSpan(ctx, `upload ${kind.toLowerCase()} verify`, async () => {
 			try {
-				return await zstdDecompressWith(compressed, CDC_MAX_CHUNK, async (raw) => {
+				return await zstdDecompressWith(compressed, maxRawSize, async (raw) => {
 					const actual = toHex(await crypto.subtle.digest('SHA-256', raw as BufferSource));
-					if (actual !== hash) {
-						return errorResponse(400, `Chunk hash mismatch: expected ${hash}, got ${actual}`);
+					if (actual !== expectedHash) {
+						return errorResponse(
+							400,
+							`${label} hash mismatch: expected ${expectedHash}, got ${actual}`
+						);
 					}
-					return { compressed, rawLength: raw.length };
+					return onMatch(raw);
 				});
 			} catch (e) {
-				return errorResponse(400, `Invalid zstd chunk: ${e}`);
+				return errorResponse(400, `Invalid zstd ${kind}: ${e}`);
 			}
 		})
 	);
@@ -1693,9 +1694,8 @@ export async function handleCdcComplete(
 	if (!cache) return errorResponse(404, `Cache not found: ${info.cache}`);
 	const invalidStore = validateStoreDirectory(info, cache.store_dir);
 	if (invalidStore) return invalidStore;
-	if (body.nar_size < LEGACY_CDC_MIN_SIZE && uploadCompressionFor(cache.compression) !== 'zstd') {
-		return errorResponse(405, 'Chunked zstd upload below 64 MiB requires a zstd cache');
-	}
+	const smallCdc = rejectSmallCdcForNonZstd(body.nar_size, cache.compression);
+	if (smallCdc) return smallCdc;
 	const invalidate = () =>
 		ctx?.waitUntil(invalidateAfterUpload(ctx, cache, info.store_path_hash, info.nar_hash));
 	if (

@@ -414,31 +414,11 @@ func flushPending(
 	return err
 }
 
-// nixBase32Table marks characters valid in Nix's 32-char base32 store hash
-// prefix (0-9a-df-np-sv-z). Anything else in the store directory (tmp-* build
-// dirs, .links, lock files) is not a store path and would make
-// `nix-store --check-validity` fail the whole flush batch.
-var nixBase32Table = func() (t [256]bool) {
-	for i := range len("0123456789abcdfghijklmnpqrsvwxyz") {
-		t["0123456789abcdfghijklmnpqrsvwxyz"[i]] = true
-	}
-	return t
-}()
-
-func hasStoreHashPrefix(name string) bool {
-	if len(name) < 33 || name[32] != '-' {
-		return false
-	}
-	for i := range 32 {
-		if !nixBase32Table[name[i]] {
-			return false
-		}
-	}
-	return true
-}
-
 func ignoredStoreName(name string) bool {
-	return !hasStoreHashPrefix(name) ||
+	// Anything without a store hash prefix (tmp-* build dirs, .links, lock
+	// files) is not a store path and would make `nix-store --check-validity`
+	// fail the whole flush batch.
+	return !nix.HasHashPrefix(name) ||
 		strings.HasSuffix(name, ".drv") ||
 		// Nix creates Linux build sandboxes beside their derivations; these
 		// directories are never registered as valid store paths.

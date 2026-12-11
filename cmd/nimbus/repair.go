@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kclejeune/nimbus/internal/api"
+	"github.com/kclejeune/nimbus/internal/fanout"
 	"github.com/kclejeune/nimbus/internal/nix"
 )
 
@@ -97,85 +98,43 @@ func (r closureRepair) run(ctx context.Context, dryRun bool) error {
 		fmt.Fprintln(r.out, "No uncovered dependencies in the GC reference graph.")
 		return nil
 	}
-	var available, unavailable []string
 	// Bound nix-store argv size even for a large repair backlog while fanning
 	// out independent local validity checks across a small worker pool.
 	const repairLocalConcurrency = 4
-	numBatches := (len(paths) + repairBatchSize - 1) / repairBatchSize
-	if numBatches == 1 {
-		p.counted(0, len(paths), "Checking local store: %d/%d dependencies", 0, len(paths))
-		valid, invalid, err := r.local(ctx, paths)
-		if err != nil {
-			return err
-		}
-		available, unavailable = valid, invalid
-		p.counted(
-			len(paths),
-			len(paths),
-			"Checked local store: %d/%d dependencies",
-			len(paths),
-			len(paths),
-		)
-	} else {
-		type localBatchResult struct {
-			valid   []string
-			invalid []string
-		}
-		results := make([]localBatchResult, numBatches)
-		lctx, cancel := context.WithCancel(ctx)
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		var firstErr error
-		checked := 0
-		sem := make(chan struct{}, repairLocalConcurrency)
-		p.counted(0, len(paths), "Checking local store: %d/%d dependencies", 0, len(paths))
-
-	localLoop:
-		for bi := range numBatches {
-			start := bi * repairBatchSize
-			batch := paths[start:min(start+repairBatchSize, len(paths))]
-			select {
-			case sem <- struct{}{}:
-			case <-lctx.Done():
-				break localLoop
+	type localBatch struct{ valid, invalid []string }
+	var mu sync.Mutex
+	checked := 0
+	p.counted(0, len(paths), "Checking local store: %d/%d dependencies", 0, len(paths))
+	batches, err := fanout.Batches(
+		ctx,
+		len(paths),
+		repairBatchSize,
+		repairLocalConcurrency,
+		func(ctx context.Context, start, end int) (localBatch, error) {
+			valid, invalid, err := r.local(ctx, paths[start:end])
+			if err != nil {
+				return localBatch{}, err
 			}
-			wg.Go(func() {
-				defer func() { <-sem }()
-				valid, invalid, err := r.local(lctx, batch)
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-						cancel()
-					}
-					mu.Unlock()
-					return
-				}
-				results[bi] = localBatchResult{valid: valid, invalid: invalid}
-				mu.Lock()
-				checked += len(batch)
-				p.counted(
-					checked,
-					len(paths),
-					"Checked local store: %d/%d dependencies",
-					checked,
-					len(paths),
-				)
-				mu.Unlock()
-			})
-		}
-		wg.Wait()
-		cancel()
-		if firstErr != nil {
-			return firstErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		for _, res := range results {
-			available = append(available, res.valid...)
-			unavailable = append(unavailable, res.invalid...)
-		}
+			mu.Lock()
+			checked += end - start
+			p.counted(
+				checked,
+				len(paths),
+				"Checked local store: %d/%d dependencies",
+				checked,
+				len(paths),
+			)
+			mu.Unlock()
+			return localBatch{valid, invalid}, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	var available, unavailable []string
+	for _, b := range batches {
+		available = append(available, b.valid...)
+		unavailable = append(unavailable, b.invalid...)
 	}
 	p.close()
 	fmt.Fprintf(
@@ -248,28 +207,23 @@ func scanReferences(
 
 	after := ""
 	pages, examined, scanned := 0, 0, 0
-	var prefetched <-chan pageFetch
-	var prefetchCancel context.CancelFunc
-	cancelPrefetch := func() {
-		if prefetchCancel != nil {
-			prefetchCancel()
-			prefetchCancel = nil
+	// next, when non-nil, delivers the following page, fetched while the
+	// current one is verified. An early return cancels and drains it.
+	var next <-chan pageFetch
+	cancelNext := func() {}
+	defer func() {
+		cancelNext()
+		if next != nil {
+			<-next
 		}
-		if prefetched != nil {
-			<-prefetched
-			prefetched = nil
-		}
-	}
+	}()
 
 	for {
 		var page *api.IntegrityPage
-		if prefetched != nil {
-			res := <-prefetched
-			prefetched = nil
-			if prefetchCancel != nil {
-				prefetchCancel()
-				prefetchCancel = nil
-			}
+		if next != nil {
+			res := <-next
+			next = nil
+			cancelNext()
 			page, err = res.page, res.err
 		} else {
 			p.update(
@@ -306,13 +260,12 @@ func scanReferences(
 			}
 			if len(hashes) > 0 {
 				pctx, cancel := context.WithCancel(ctx)
-				prefetchCancel = cancel
 				ch := make(chan pageFetch, 1)
-				go func(cursor string) {
-					pg, ferr := client.UncoveredReferences(pctx, cache, cursor)
+				go func() {
+					pg, ferr := client.UncoveredReferences(pctx, cache, nextAfter)
 					ch <- pageFetch{page: pg, err: ferr}
-				}(nextAfter)
-				prefetched = ch
+				}()
+				next, cancelNext = ch, cancel
 			}
 		}
 
@@ -324,7 +277,6 @@ func scanReferences(
 			status = &api.ReferenceStatus{}
 		}
 		if err != nil {
-			cancelPrefetch()
 			return nil, nil, fmt.Errorf(
 				"verifying reference coverage (requires a Worker with maintenance support): %w",
 				err,
@@ -344,7 +296,6 @@ func scanReferences(
 		scanned += page.ScannedHashes
 		examined += len(hashes)
 		if nextAfter == "" {
-			cancelPrefetch()
 			break
 		}
 		after = nextAfter

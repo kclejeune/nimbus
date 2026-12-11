@@ -404,10 +404,8 @@ export async function findNarWithChunks(
 	const rank = new Map(narHashes.map((h, i) => [h, i]));
 	results.sort(
 		(a, b) =>
-			(preferredCompression
-				? (a.nar_compression === preferredCompression ? 0 : 1) -
-					(b.nar_compression === preferredCompression ? 0 : 1)
-				: 0) ||
+			Number(b.nar_compression === preferredCompression) -
+				Number(a.nar_compression === preferredCompression) ||
 			(rank.get(a.nar_hash) ?? Infinity) - (rank.get(b.nar_hash) ?? Infinity) ||
 			a.nar_id - b.nar_id
 	);

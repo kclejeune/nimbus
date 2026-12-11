@@ -379,14 +379,10 @@ func (nw *narWriter) dumpDir(path string, depth int) error {
 		return err
 	}
 
-	hasCaseHack := false
-	for _, e := range entries {
-		if strings.Contains(e.Name(), caseHackSuffix) {
-			hasCaseHack = true
-			break
-		}
-	}
-
+	// Scan names first so `nix config show` only runs for a hacked directory.
+	hasCaseHack := slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+		return strings.Contains(e.Name(), caseHackSuffix)
+	})
 	if hasCaseHack && nw.useCaseHack() {
 		unhacked := make([]narDirEntry, len(entries))
 		for i, e := range entries {

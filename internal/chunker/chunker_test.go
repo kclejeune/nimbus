@@ -3,6 +3,7 @@ package chunker
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"testing"
 )
 
@@ -172,29 +173,22 @@ func TestDifferentialAgainstReference(t *testing.T) {
 
 func TestAcquireReleaseReuse(t *testing.T) {
 	buf := makeBuf(48*1024*1024, 0xdeadbeef)
-	for range 3 {
+	for round := range 3 {
 		c := Acquire()
 		var sizes []int
-		if err := c.Push(buf, func(chunk []byte) error {
+		emit := func(chunk []byte) error {
 			sizes = append(sizes, len(chunk))
 			return nil
-		}); err != nil {
+		}
+		if err := c.Push(buf, emit); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Finish(func(chunk []byte) error {
-			sizes = append(sizes, len(chunk))
-			return nil
-		}); err != nil {
+		if err := c.Finish(emit); err != nil {
 			t.Fatal(err)
 		}
 		Release(c)
-		if len(sizes) != len(goldenSizes) {
-			t.Fatalf("got %v, want %v", sizes, goldenSizes)
-		}
-		for i := range goldenSizes {
-			if sizes[i] != goldenSizes[i] {
-				t.Fatalf("chunk %d: got %d, want %d", i, sizes[i], goldenSizes[i])
-			}
+		if !slices.Equal(sizes, goldenSizes) {
+			t.Fatalf("round %d: got %v, want %v", round, sizes, goldenSizes)
 		}
 	}
 }
