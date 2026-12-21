@@ -76,6 +76,13 @@ export class GcPacer {
 		return this.deferred?.until ?? Date.now() + this.delay();
 	}
 
+	remainingWriteBudget(): number {
+		const now = Date.now();
+		this.recent = this.recent.filter((s) => s.at + GC_WINDOW_MS > now);
+		const written = this.recent.reduce((sum, s) => sum + s.written, 0);
+		return Math.max(0, GC_WRITE_BUDGET_ROWS - written);
+	}
+
 	check(): void {
 		if (this.deferred) throw this.deferred;
 	}
@@ -210,4 +217,8 @@ export function gcCheckpoint(db: D1Database): void {
 
 export function gcCheckDeadline(db: D1Database): void {
 	pacers.get(db)?.checkDeadline();
+}
+
+export function gcRemainingWriteBudget(db: D1Database): number {
+	return pacers.get(db)?.remainingWriteBudget() ?? GC_WRITE_BUDGET_ROWS;
 }

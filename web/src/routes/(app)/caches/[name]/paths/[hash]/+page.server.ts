@@ -205,7 +205,9 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 			? new Date(retentionCutoff(now, cache.retention_period)).toISOString()
 			: null;
 	const selfFresh =
-		cutoffIso === null || (object.last_accessed_at ?? object.created_at) >= cutoffIso;
+		cutoffIso === null ||
+		object.created_at >= cutoffIso ||
+		(object.last_accessed_at !== null && object.last_accessed_at >= cutoffIso);
 	const checkPins = !pinnedHere && referrerCount > 0;
 	const checkAncestor =
 		!pinnedHere && referrerCount > 0 && (object.detached_at !== null || !selfFresh);

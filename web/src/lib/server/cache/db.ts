@@ -1170,6 +1170,7 @@ export function insertObjectStmt(
 					? "EXISTS (SELECT 1 FROM upstream u JOIN cache c ON c.id = ?1 LEFT JOIN cache_upstream cu ON cu.cache_id = c.id AND cu.upstream_id = u.id WHERE u.id = ?13 AND u.public_key = ?14 AND u.url = ?15 AND c.deleted_at IS NULL AND COALESCE(cu.mode, u.default_mode) = 'persist') "
 					: '1 ') +
 				// A revival/replacement starts a new publication and push grace period.
+				// Preserve the actual last pull. Retention uses the later of both timestamps.
 				// An unchanged, attached re-publish remains a no-op.
 				'ON CONFLICT (cache_id, store_path_hash) DO UPDATE SET nar_id = excluded.nar_id, ' +
 				'detached_at = NULL, created_at = excluded.created_at, source = excluded.source, created_by = excluded.created_by ' +

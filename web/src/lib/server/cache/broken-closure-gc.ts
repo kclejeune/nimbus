@@ -4,7 +4,7 @@ import { dbAll, dbBatch, dbFirst, dbRun } from './db';
 import { checkReferences, uncoveredReferences } from './closure-repair';
 import { applyPurge, purgePlan, readPurgeUpstreams } from './closure-purge';
 import type { ExecutionContext } from './platform';
-import { GcDeferred, gcWorkUnit, isGcInterrupt } from './gc-pacing';
+import { gcWorkUnit, isGcInterrupt } from './gc-pacing';
 
 type Env = App.Platform['env'];
 type State = {
@@ -15,6 +15,8 @@ type State = {
 };
 const MAX_REFERENCES = 64;
 const MAX_LIVE_PROBES = 200;
+// Leave headroom before PURGE_CTES rejects observations at one hour.
+const REFRESH_MS = 45 * 60_000;
 const MAX_PLAN_QUERIES = 4;
 const MAX_REMOVALS = 500;
 const WALL_BUDGET_MS = 60_000;
@@ -24,6 +26,7 @@ export interface BrokenGcProgress {
 		config: string;
 		days: number;
 		queue: string[][];
+		checkedAt?: number; // absent on pre-upgrade checkpoints
 		plans: number;
 		remaining: number;
 		inFlight?: boolean;
@@ -198,7 +201,15 @@ export async function runBrokenClosureGc(
 					...due.filter((r) => r.ref_hash > state.purge_after_hash),
 					...due.filter((r) => r.ref_hash <= state.purge_after_hash)
 				].map((r) => [r.ref_hash]);
-				return { config, days: cache.days, queue, plans: 0, remaining: MAX_REMOVALS, stats };
+				return {
+					config,
+					days: cache.days,
+					checkedAt: started,
+					queue,
+					plans: 0,
+					remaining: MAX_REMOVALS,
+					stats
+				};
 			});
 			if (!pending) return stats;
 			if (scan?.progress) scan.progress.pending = pending;
@@ -213,6 +224,49 @@ export async function runBrokenClosureGc(
 			pending.remaining > 0 &&
 			Date.now() - started < WALL_BUDGET_MS
 		) {
+			const checkedAt = Date.now();
+			if (checkedAt - (pending.checkedAt ?? 0) >= REFRESH_MS) {
+				// The queue is a subset of the original probe budget under the same config.
+				// If a stale persisted queue ever exceeds it, drop pending so it cannot wedge.
+				const hashes = queue.flat();
+				if (hashes.length * upstreams.length > MAX_LIVE_PROBES) {
+					if (scan?.progress) delete scan.progress.pending;
+					break;
+				}
+				const missing = await gcWorkUnit(db, async () => {
+					const checked = await checkReferences(db, cache.name, upstreams, hashes, undefined, true);
+					const confirmed = JSON.stringify(checked.missing);
+					// Never recreate a clock reset by another operation. Unknowns, like
+					// recoveries, must start a new observation period before deletion.
+					await dbBatch(db, [
+						db
+							.prepare(
+								`DELETE FROM broken_reference WHERE cache_id=?1 AND upstream_config=?2
+								 AND ref_hash IN (SELECT value FROM json_each(?3))
+								 AND ref_hash NOT IN (SELECT value FROM json_each(?4))`
+							)
+							.bind(cache.id, config, JSON.stringify(hashes), confirmed),
+						db
+							.prepare(
+								`UPDATE broken_reference SET last_checked_at=?3 WHERE cache_id=?1 AND upstream_config=?2
+								 AND ref_hash IN (SELECT value FROM json_each(?4))`
+							)
+							.bind(cache.id, config, new Date(checkedAt).toISOString(), confirmed)
+					]);
+					return new Set(checked.missing);
+				});
+				stats.automatic_refs_checked += hashes.length;
+				pending.checkedAt = checkedAt;
+				queue.splice(
+					0,
+					queue.length,
+					...queue
+						.map((group) => group.filter((hash) => missing.has(hash)))
+						.filter((group) => group.length)
+				);
+				await scan?.checkpoint(cache.id, true);
+				continue;
+			}
 			const references = queue[0];
 			// Selection, fresh atomic validation/apply and cursor commit form one
 			// unit. Every completed plan (even a protected/oversized one) advances

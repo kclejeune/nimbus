@@ -161,7 +161,9 @@ export function remainingFreshMs(headers: Headers): number {
 	return Math.max(0, Number(maxAge[1]) - age) * 1000;
 }
 
-const candidateFills = new ReadCoalescer<{ rows: db.LiveCacheRow[]; filledAt: number }>();
+const candidateFills = new ReadCoalescer<{ rows: db.LiveCacheRow[]; filledAt: number }>(
+	'candidates'
+);
 
 /** Fresh candidate membership read from D1, coalesced across overlapping
  * fills in the isolate. Does not charge backend-read admission: callers

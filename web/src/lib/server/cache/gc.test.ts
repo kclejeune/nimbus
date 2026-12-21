@@ -338,7 +338,9 @@ it('checkpoints a completed cache before yielding and skips its graph on resume'
 	// closure CTE entirely after its candidate pre-check.
 	expect(queries.filter((q) => q.startsWith('WITH RECURSIVE candidate(id)'))).toHaveLength(0);
 	expect(
-		queries.filter((q) => q.includes('COALESCE(last_accessed_at, created_at) < ?2'))
+		queries.filter((q) =>
+			q.includes('created_at < ?2 AND (last_accessed_at IS NULL OR last_accessed_at < ?2)')
+		)
 	).toHaveLength(1);
 });
 
@@ -1319,4 +1321,269 @@ it('does not skip the next broken-closure group when a post-purge checkpoint hit
 	await continueScheduledGc(f.env);
 	expect(f.job()).toBeNull();
 	expect(f.count('object')).toBe(0);
+});
+
+it('keeps a republished path and its dependencies despite a stale last pull, using indexed scans', async () => {
+	const f = fixture(3);
+	f.sqlite
+		.prepare('UPDATE object SET last_accessed_at=created_at, created_at=?,refs=? WHERE id=1')
+		.run(new Date().toISOString(), JSON.stringify([String(2).padStart(32, '0') + '-dep']));
+	const plans: string[][] = [];
+	const prepare = f.db.prepare.bind(f.db);
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		if (sql.includes('INDEXED BY idx_object_cache_created'))
+			plans.push(
+				f.sqlite
+					.prepare('EXPLAIN QUERY PLAN ' + sql)
+					.all()
+					.map((r) => String(r.detail))
+			);
+		return prepare(sql);
+	});
+	const stats = await runGc(f.env, { integrityReport: false });
+	expect(stats.expired_objects_reaped).toBe(1);
+	expect(f.sqlite.prepare('SELECT id FROM object ORDER BY id').all()).toEqual([
+		{ id: 1 },
+		{ id: 2 }
+	]);
+	expect(plans).toHaveLength(2);
+	for (const plan of plans)
+		expect(plan).toContainEqual(
+			expect.stringContaining('idx_object_cache_created (cache_id=? AND created_at<?)')
+		);
+});
+
+it.each(['touch', 'revive', 'pin', 'parent', 'unsynced', 'reattach'])(
+	'rechecks a concurrent %s inside the deletion batch',
+	async (kind) => {
+		const f = fixture();
+		// Isolate the detached pass. A bare reattach leaves the original publication expired.
+		if (kind === 'reattach')
+			f.sqlite.exec(
+				'UPDATE cache SET retention_period=NULL; UPDATE object SET detached_at=created_at'
+			);
+		const prepare = f.db.prepare.bind(f.db);
+		let injected = false;
+		vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+			if (!injected && sql.startsWith('INSERT OR IGNORE INTO path_purge')) {
+				injected = true;
+				const now = new Date().toISOString();
+				if (kind === 'touch') f.sqlite.prepare('UPDATE object SET last_accessed_at=?').run(now);
+				if (kind === 'revive') f.sqlite.prepare('UPDATE object SET created_at=?').run(now);
+				if (kind === 'reattach') f.sqlite.exec('UPDATE object SET detached_at=NULL');
+				if (kind === 'pin')
+					f.sqlite.exec(
+						'INSERT INTO gc_root(cache_id,store_path_hash,created_at) SELECT cache_id,store_path_hash,created_at FROM object'
+					);
+				if (kind === 'parent' || kind === 'unsynced') {
+					f.sqlite
+						.prepare(
+							"INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,created_at,refs) SELECT 2,1,1,'parent','parent',?,json_array(store_path_hash||'-dep') FROM object WHERE id=1"
+						)
+						.run(now);
+					if (kind === 'parent')
+						f.sqlite.exec(
+							"INSERT INTO object_ref SELECT 2,store_path_hash,1 FROM object WHERE id=1;UPDATE server_config SET value='2' WHERE key='ref_sync_watermark'"
+						);
+				}
+			}
+			return prepare(sql);
+		});
+		const stats = await runGc(f.env, { integrityReport: false });
+		expect(injected).toBe(true);
+		expect(f.sqlite.prepare('SELECT id FROM object WHERE id=1').get()).toBeDefined();
+		expect(stats.expired_objects_reaped + stats.detached_objects_reaped).toBe(0);
+		expect(f.count('path_purge')).toBe(0);
+	}
+);
+
+it('journals only the surviving deletion subset and advances past a guarded row', async () => {
+	const f = fixture(3);
+	const prepare = f.db.prepare.bind(f.db);
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		if (sql.startsWith('INSERT OR IGNORE INTO path_purge'))
+			f.sqlite
+				.prepare('UPDATE object SET last_accessed_at=? WHERE id=2')
+				.run(new Date().toISOString());
+		return prepare(sql);
+	});
+	const stats = await runGc(f.env, { integrityReport: false });
+	expect(stats.expired_objects_reaped).toBe(2);
+	expect(f.sqlite.prepare('SELECT id FROM object').all()).toEqual([{ id: 2 }]);
+	expect(
+		f.sqlite.prepare('SELECT removed,json_array_length(objects) n FROM path_purge').get()
+	).toEqual({ removed: 2, n: 2 });
+});
+
+it('splits a high-fanout retention page without losing the tail', async () => {
+	const f = fixture(65);
+	f.sqlite
+		.prepare('UPDATE object SET refs=?')
+		.run(
+			JSON.stringify(
+				Array.from({ length: 5 }, (_, i) => String(100 + i).padStart(32, '0') + '-missing')
+			)
+		);
+	const stats = await runGc(f.env, { integrityReport: false });
+	expect(stats.expired_objects_reaped).toBe(65);
+	expect(f.sqlite.prepare('SELECT removed FROM path_purge ORDER BY rowid').all()).toEqual([
+		{ removed: 38 },
+		{ removed: 27 }
+	]);
+});
+
+it.each(['pin', 'touch', 'unsynced'] as const)(
+	'protects a dependency across page boundaries when an out-of-page ancestor gets %s',
+	async (kind) => {
+		const f = fixture(100);
+		const h = (n: number) => String(n).padStart(32, '0');
+		// Expired parent 100 (outside the 99-row first page) references expired child 1 (inside page 1).
+		f.sqlite.prepare('UPDATE object SET refs=? WHERE id=100').run(JSON.stringify([`${h(1)}-dep`]));
+		const prepare = f.db.prepare.bind(f.db);
+		let injected = false;
+		vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+			if (!injected && sql.startsWith('INSERT OR IGNORE INTO path_purge')) {
+				injected = true;
+				const now = new Date().toISOString();
+				if (kind === 'pin') {
+					f.sqlite
+						.prepare('INSERT INTO gc_root(cache_id,store_path_hash,created_at) VALUES(1,?,?)')
+						.run(h(100), now);
+				} else if (kind === 'touch') {
+					f.sqlite.prepare('UPDATE object SET last_accessed_at=? WHERE id=100').run(now);
+				} else {
+					f.sqlite
+						.prepare(
+							'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,created_at,refs) VALUES(101,1,1,?,?,?,?)'
+						)
+						.run(h(101), `/nix/store/${h(101)}-new`, now, JSON.stringify([`${h(100)}-parent`]));
+				}
+			}
+			return prepare(sql);
+		});
+		await runGc(f.env, { integrityReport: false });
+		expect(injected).toBe(true);
+		const surviving = f.sqlite
+			.prepare('SELECT id FROM object ORDER BY id')
+			.all()
+			.map((r) => Number(r.id));
+		expect(surviving).toContain(1);
+		expect(surviving).toContain(100);
+	}
+);
+
+it('protects descendants in a >99-object size closure when the victim is touched before deletion', async () => {
+	const f = fixture(0);
+	const h = (n: number) => String(n).padStart(32, '0');
+	const now = new Date().toISOString();
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL, retention_max_bytes=50 WHERE id=1');
+	f.sqlite.exec(
+		"INSERT INTO chunk(id,state,chunk_hash,chunk_size,file_size,remote_file,remote_file_id,created_at) VALUES(1,'V','ch1',100,100,'{}','k1','2026-01-01')"
+	);
+	f.sqlite.exec('UPDATE nar SET file_size=100 WHERE id=1');
+	f.sqlite.exec("INSERT INTO chunkref(nar_id,seq,chunk_id,chunk_hash) VALUES(1,0,1,'ch1')");
+	// Chain of 105 objects: 1 -> 2 -> ... -> 105 (spans two 99-row deletion pages).
+	const insert = f.sqlite.prepare(
+		'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,refs,created_at) VALUES(?,1,1,?,?,?,?)'
+	);
+	for (let i = 1; i <= 105; i++) {
+		insert.run(
+			i,
+			h(i),
+			`/nix/store/${h(i)}-p`,
+			i < 105 ? JSON.stringify([`${h(i + 1)}-p`]) : '[]',
+			now
+		);
+	}
+	const prepare = f.db.prepare.bind(f.db);
+	let touched = false;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		if (!touched && sql.startsWith('INSERT OR IGNORE INTO path_purge')) {
+			touched = true;
+			// Victim 1 is touched right before page 1's atomic receipt+delete runs.
+			f.sqlite
+				.prepare('UPDATE object SET last_accessed_at=? WHERE id=1')
+				.run(new Date(Date.now() + 1000).toISOString());
+		}
+		return prepare(sql);
+	});
+	const stats = await runGc(f.env, { integrityReport: false });
+	expect(touched).toBe(true);
+	expect(stats.size_evicted_objects).toBe(0);
+	expect(f.count('object')).toBe(105);
+	expect(f.count('path_purge')).toBe(0);
+});
+
+it('remeasures size budget after a partial closure eviction instead of over-evicting', async () => {
+	const f = fixture(0);
+	const h = (n: number) => String(n).padStart(32, '0');
+	const t1 = '2026-10-01T00:00:00.000Z';
+	const t2 = '2026-10-02T00:00:00.000Z';
+	// Cache limit 150 bytes: victim 1 (100B, old) -> dep 2 (100B); unrelated 3 (100B, newer).
+	// Total = 300B > 150B. If dep 2 is pinned concurrently, victim 1 is still deleted (100B freed -> 200B),
+	// wait: if limit is 250B, deleting victim 1 alone brings total to 200B <= 250B, so unrelated 3 MUST NOT be evicted!
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL, retention_max_bytes=250 WHERE id=1');
+	for (const id of [1, 2, 3]) {
+		f.sqlite
+			.prepare(
+				"INSERT OR REPLACE INTO nar(id,state,nar_hash,nar_size,file_size,created_at) VALUES(?,'V',?,100,100,?)"
+			)
+			.run(id, `nar${id}`, t1);
+	}
+	f.sqlite
+		.prepare(
+			'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,refs,created_at) VALUES(1,1,1,?,?,?,?),(2,1,2,?,?,?,?),(3,1,3,?,?,?,?)'
+		)
+		.run(
+			h(1),
+			`/nix/store/${h(1)}-a`,
+			JSON.stringify([`${h(2)}-b`]),
+			t1,
+			h(2),
+			`/nix/store/${h(2)}-b`,
+			'[]',
+			t1,
+			h(3),
+			`/nix/store/${h(3)}-c`,
+			'[]',
+			t2
+		);
+	const prepare = f.db.prepare.bind(f.db);
+	let pinned = false;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		if (!pinned && sql.startsWith('INSERT OR IGNORE INTO path_purge')) {
+			pinned = true;
+			f.sqlite
+				.prepare('INSERT INTO gc_root(cache_id,store_path_hash,created_at) VALUES(1,?,?)')
+				.run(h(2), t2);
+		}
+		return prepare(sql);
+	});
+	const stats = await runGc(f.env, { integrityReport: false });
+	expect(pinned).toBe(true);
+	expect(stats.size_evicted_objects).toBe(1);
+	const remaining = f.sqlite
+		.prepare('SELECT id FROM object ORDER BY id')
+		.all()
+		.map((r) => Number(r.id));
+	// Object 2 (pinned) and object 3 (cache is now 200B <= 250B) both survive.
+	expect(remaining).toEqual([2, 3]);
+});
+
+it('recovers deletion accounting when dbBatch retries after an ambiguous commit', async () => {
+	const f = fixture(2);
+	const original = f.db.batch.bind(f.db);
+	let lost = false;
+	vi.spyOn(f.db, 'batch').mockImplementation(async (stmts) => {
+		const rows = await original(stmts);
+		if (!lost && f.count('object') === 0 && f.count('path_purge') === 1) {
+			lost = true;
+			throw new Error('D1_ERROR: Network connection lost.');
+		}
+		return rows;
+	});
+	const stats = await runGc(f.env, { integrityReport: false });
+	expect(lost).toBe(true);
+	expect(f.count('object')).toBe(0);
+	expect(stats.expired_objects_reaped).toBe(2);
 });

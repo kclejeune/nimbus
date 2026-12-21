@@ -1,5 +1,5 @@
 import { AsyncMemo } from './async-memo';
-import { countMetadataRead } from './latency';
+import { countMetadataRead, type FillKind } from './latency';
 import { settled, valueOf, type Result } from './result';
 import { isStoreRecoveryBypassed } from './store-transport';
 
@@ -11,6 +11,7 @@ const NO_TTL = () => 0;
  * The lease exceeds the multi-second D1 stalls seen in production, but an
  * abandoned request cannot prevent another caller from making progress. */
 export class ReadCoalescer<T> {
+	constructor(private readonly kind?: FillKind) {}
 	private readonly fills = new AsyncMemo<Result<T>>(0, 1_000, 15_000);
 
 	/** Clearing a key makes its waiters reload rather than share the fill. */
@@ -30,7 +31,7 @@ export class ReadCoalescer<T> {
 			if (isStoreRecoveryBypassed()) return valueOf(await fill());
 			return valueOf(await this.fills.get(key, fill, NO_TTL));
 		} finally {
-			countMetadataRead(!loaded);
+			countMetadataRead(!loaded, this.kind);
 		}
 	}
 }

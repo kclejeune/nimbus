@@ -1,6 +1,9 @@
+import { upstreamRefusal } from './upstream-refusal';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
 	countD1,
+	countMetadataRead,
+	narinfoMetadata,
 	countLoopbackFallback,
 	measure,
 	observeRequest,
@@ -151,4 +154,55 @@ it('records request abort and range context without classifying every disconnect
 		requestAborted: true,
 		abortReason: 'Error: caller stopped'
 	});
+});
+
+it('logs fill breakdowns and narinfo ages only in sampled JSON', async () => {
+	const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+	const req = new Request('https://cache.test/hash.narinfo');
+	await observeRequest(req, {} as App.Platform['env'], 'gateway', async () => {
+		countMetadataRead(false, 'candidates');
+		countMetadataRead(true, 'upstreamConfig');
+		const response = new Response('ok', { headers: { Age: '11', 'CF-Cache-Status': 'EXPIRED' } });
+		narinfoMetadata(req, 'upstream', 'envelope', response, { bodyAgeSec: 11, envelopeAgeSec: 4 });
+		return response;
+	});
+	expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+		edge: 'EXPIRED',
+		metadataReads: { origin: 1, coalesced: 1 },
+		metadataReadsByKind: {
+			candidates: { origin: 1, coalesced: 0 },
+			upstreamConfig: { origin: 0, coalesced: 1 }
+		},
+		narinfo: {
+			mode: 'anonymous',
+			path: 'envelope',
+			source: 'upstream',
+			ageSec: 11,
+			bodyAgeSec: 11,
+			envelopeAgeSec: 4
+		}
+	});
+});
+
+it('correlates probe and outcome even when the store latency sample is skipped', async () => {
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	vi.spyOn(Math, 'random').mockReturnValue(0.9);
+	const requestId = crypto.randomUUID();
+	await observeRequest(
+		new Request('https://cache.test/_proxy_upstream/x.narinfo', {
+			headers: { 'X-Nimbus-Store-Request': requestId }
+		}),
+		{ CACHE_METRICS_SAMPLE: '10' } as App.Platform['env'],
+		'store',
+		async () => {
+			upstreamRefusal('probe', 'probe_budget', { upstreamId: 5 });
+			upstreamRefusal('outcome', 'probe_budget');
+			return new Response(null, { status: 503 });
+		}
+	);
+	expect(warn.mock.calls.map(([line]) => JSON.parse(line))).toEqual(
+		['probe', 'outcome'].map((scope) =>
+			expect.objectContaining({ requestId, scope, layer: 'store', reason: 'probe_budget' })
+		)
+	);
 });

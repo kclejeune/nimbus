@@ -1,5 +1,5 @@
 import { AdmissionError } from './admission';
-import { countLoopbackFallback } from './latency';
+import { countLoopbackFallback, STORE_REQUEST_ID_HEADER } from './latency';
 import { BODY_READ_BYTES, withinMs, type BatchReader, type ExecutionContext } from './platform';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { withSpan } from './tracing';
@@ -76,7 +76,7 @@ const recovery = new AsyncLocalStorage<Recovery>();
  * Keep origin refusals (especially 429/503 admission) out of recovery. */
 export const isStoreTransportFailure = (status: number): boolean =>
 	status === 502 || status === 520;
-export const STORE_REQUEST_ID_HEADER = 'X-Nimbus-Store-Request';
+export { STORE_REQUEST_ID_HEADER };
 
 /** A failed transport bypasses further loopbacks in this recovery path.
  * Successful calls never consume another call's timeout or cache access. */

@@ -3,7 +3,7 @@ import { serveLargeNarRange } from './nar-range';
 // worker-entry.ts when a request arrives on the cache hostname. Fully native
 // TypeScript — the legacy Rust worker is no longer involved.
 
-import { observeRequest, measure } from './latency';
+import { observeRequest, measure, narinfoMetadata } from './latency';
 import { AsyncMemo } from './async-memo';
 import {
 	touchViaStore,
@@ -636,7 +636,12 @@ async function anonymousNarInfo(
 	env: Env,
 	ctx: ExecutionContext | undefined,
 	hash: string
-): Promise<{ cached: Candidates; response?: Response; winnerId: number | null }> {
+): Promise<{
+	cached: Candidates;
+	response?: Response;
+	winnerId: number | null;
+	ages: { envelopeAgeSec?: number; bodyAgeSec?: number };
+}> {
 	const internal = internalRequest(
 		env,
 		`/_anonymous_narinfo_v2/${hash}`,
@@ -672,16 +677,20 @@ async function anonymousNarInfo(
 	const maxAge = Number(/(?:^|[\s,])max-age=(\d+)/.exec(policy)?.[1] ?? 0);
 	const staleAge = Number(/stale-while-revalidate=(\d+)/.exec(policy)?.[1] ?? 0);
 	const bodyAge = Date.now() - envelope.responseFilledAt;
+	const ages = {
+		envelopeAgeSec: result.headers.has('Age') ? Number(result.headers.get('Age')) : undefined,
+		bodyAgeSec: Number.isFinite(bodyAge) ? Math.max(0, Math.floor(bodyAge / 1000)) : undefined
+	};
 	if (
 		(!Number.isFinite(bodyAge) || bodyAge >= (maxAge + staleAge) * 1000) &&
 		!/no-store/.test(policy)
 	) {
 		await disposeLoopback(response);
-		return { cached, winnerId: envelope.winnerId };
+		return { cached, winnerId: envelope.winnerId, ages };
 	}
 	if (Number.isFinite(bodyAge))
 		response.headers.set('Age', String(Math.max(0, Math.floor(bodyAge / 1000))));
-	return { cached, response, winnerId: envelope.winnerId };
+	return { cached, response, winnerId: envelope.winnerId, ages };
 }
 
 async function handleProxyNarInfo(
@@ -697,6 +706,7 @@ async function handleProxyNarInfo(
 	// Known-absent paths short-circuit before any token or D1 work: absence is
 	// token-independent, and mass queries re-ask for every miss.
 	if (isKnownAbsent(storePathHash)) {
+		narinfoMetadata(request, 'miss', 'memo');
 		recordRead(env, 'narinfo', UNIFIED_LABEL, { status: 404, edge: 'memo' });
 		return errorResponse(404, 'Not found', 'NoSuchObject');
 	}
@@ -772,6 +782,13 @@ async function handleProxyNarInfo(
 		} else if (!response) {
 			throw upstream.error;
 		} else if (response.status === 404) {
+			narinfoMetadata(
+				request,
+				'miss',
+				combinedResponse ? 'envelope' : 'standalone',
+				response,
+				combined?.ages
+			);
 			// The absent memo is token-independent, so only an empty candidate
 			// set (nothing local for anyone) plus an upstream miss may record it.
 			if (candidates.length === 0) recordAbsent(storePathHash);
@@ -779,6 +796,13 @@ async function handleProxyNarInfo(
 			await disposeLoopback(response);
 			return errorResponse(404, 'Not found', 'NoSuchObject');
 		} else {
+			narinfoMetadata(
+				request,
+				'upstream',
+				combinedResponse ? 'envelope' : 'standalone',
+				response,
+				combined?.ages
+			);
 			// A 200 here is upstream content served through the union fallback.
 			recordRead(env, 'narinfo', UNIFIED_LABEL, {
 				status: response.status,
@@ -792,6 +816,7 @@ async function handleProxyNarInfo(
 		}
 	}
 	if (combinedResponse?.ok && combined?.winnerId === winner.id) {
+		narinfoMetadata(request, 'local', 'envelope', combinedResponse, combined.ages);
 		recordRead(env, 'narinfo', UNIFIED_LABEL, {
 			status: combinedResponse.status,
 			edge: storeEdge(combinedResponse)
@@ -826,6 +851,7 @@ async function handleProxyNarInfo(
 			response = await fetchWinner(winner);
 		}
 	}
+	narinfoMetadata(request, 'local', 'standalone', response, combined?.ages);
 	recordRead(env, 'narinfo', UNIFIED_LABEL, { status: response.status, edge: storeEdge(response) });
 	return withCachePolicy(response, winner.is_public === 1);
 }

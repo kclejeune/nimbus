@@ -107,7 +107,9 @@ normal fills, not a delay imposed on the uncached recovery attempt.
 A mutation clears its key, so existing waiters and later callers reload. As with
 other edge fills, replication and in-flight work can still race a purge.
 
-Timing logs expose `metadataReads.origin` and `metadataReads.coalesced`. Compare
+Timing logs expose `metadataReads.origin` and `metadataReads.coalesced`.
+The same counters under `metadataReadsByKind.candidates` and
+`metadataReadsByKind.upstreamConfig` separate the two fill types. Compare
 those counts per route and version to determine whether same-key bursts are
 common enough for coalescing to matter. They count logical fills, not SQL
 statements or a global cache hit rate.
@@ -316,9 +318,19 @@ explain the original November 16 disconnect.
 
 `nimbus.upstream_refusal` distinguishes probe-budget refusal, unexpected upstream
 status, invalid narinfo, signature rejection, network/timeout, circuit cooldown,
-signing and lookup errors. Upstream IDs and status codes are fields; URLs,
+signing and lookup errors. Group by `layer` and `requestId` within a request.
+Count `scope=outcome` for failed root lookups and `scope=probe` for individual
+upstream failures. A later upstream can still succeed after a failed probe.
+Store IDs match `nimbus.store`. Upstream IDs and status codes are fields. URLs,
 credentials and personal identifiers are omitted. Refusal and cache policy are
 unchanged.
+
+For sampled root narinfo requests, group `nimbus.latency` by `edge`,
+`narinfo.mode`, `narinfo.source` and `narinfo.path`. Mode reflects the presence
+of credentials. Compare `ageSec` on the selected response with `envelopeAgeSec`
+and `bodyAgeSec` from the combined lookup when available. A standalone result
+with envelope ages means the gateway discarded the combined body. These fields
+appear only in JSON logs.
 
 ## Completion-prefetch experiment
 

@@ -28,7 +28,20 @@ type Stage =
 	| 'cdcPublish'
 	| 'chunkRelease'
 	| 'chunkRead';
+export const STORE_REQUEST_ID_HEADER = 'X-Nimbus-Store-Request';
+export type FillKind = 'candidates' | 'upstreamConfig';
+type ReadCounts = { origin: number; coalesced: number };
 interface Sample {
+	metadataReadsByKind?: Partial<Record<FillKind, ReadCounts>>;
+	narinfo?: {
+		mode: 'anonymous' | 'authenticated';
+		source: 'local' | 'upstream' | 'miss' | 'error';
+		path: 'envelope' | 'standalone' | 'memo';
+		edge?: string;
+		ageSec?: number;
+		envelopeAgeSec?: number;
+		bodyAgeSec?: number;
+	};
 	timings: Partial<Record<Stage, number>>;
 	d1: number;
 	rowsRead: number;
@@ -46,7 +59,7 @@ interface Sample {
 	d1PrimarySqlMs: number;
 	d1Attempts: number;
 	candidate?: { source: string; listed: boolean };
-	metadataReads?: { origin: number; coalesced: number };
+	metadataReads?: ReadCounts;
 	upload?: {
 		chunks: number;
 		rawBytes: number;
@@ -54,10 +67,40 @@ interface Sample {
 		prefetchedChunks?: number;
 	};
 }
-const current = new AsyncLocalStorage<Sample>();
+interface RequestContext {
+	layer: 'gateway' | 'store';
+	requestId?: string;
+	sample?: Sample;
+}
+const current = new AsyncLocalStorage<RequestContext>();
+
+// Unsampled refusals also need correlation. Allocate gateway IDs lazily.
+export function refusalContext() {
+	const ctx = current.getStore();
+	if (ctx) return { layer: ctx.layer, requestId: (ctx.requestId ??= crypto.randomUUID()) };
+}
+
+export function narinfoMetadata(
+	request: Request,
+	source: 'local' | 'upstream' | 'miss',
+	path: 'envelope' | 'standalone' | 'memo',
+	response?: Response,
+	envelope?: { envelopeAgeSec?: number; bodyAgeSec?: number }
+) {
+	const sample = current.getStore()?.sample;
+	if (!sample) return;
+	sample.narinfo = {
+		mode: request.headers.has('Authorization') ? 'authenticated' : 'anonymous',
+		source: response?.status === 404 ? 'miss' : response && !response.ok ? 'error' : source,
+		path,
+		edge: response?.headers.get('CF-Cache-Status') ?? undefined,
+		ageSec: response?.headers.has('Age') ? Number(response.headers.get('Age')) : undefined,
+		...envelope
+	};
+}
 
 export async function measure<T>(stage: Stage, op: () => Promise<T>): Promise<T> {
-	const state = current.getStore();
+	const state = current.getStore()?.sample;
 	if (!state) return op();
 	const start = performance.now();
 	try {
@@ -68,21 +111,26 @@ export async function measure<T>(stage: Stage, op: () => Promise<T>): Promise<T>
 }
 /** Stream pumps retain this counter after the header sample has been emitted. */
 export function countLoopbackFallback(): void {
-	const s = current.getStore();
+	const s = current.getStore()?.sample;
 	if (s) {
 		s.loopbackFallbacks++;
 		s.retries++;
 	}
 }
 export function candidateMetadata(source: string, listed: boolean): void {
-	const s = current.getStore();
+	const s = current.getStore()?.sample;
 	if (s) s.candidate = { source, listed };
 }
-export function countMetadataRead(coalesced: boolean): void {
-	const s = current.getStore();
+export function countMetadataRead(coalesced: boolean, kind?: FillKind): void {
+	const s = current.getStore()?.sample;
 	if (!s) return;
 	s.metadataReads ??= { origin: 0, coalesced: 0 };
-	s.metadataReads[coalesced ? 'coalesced' : 'origin']++;
+	const key = coalesced ? 'coalesced' : 'origin';
+	s.metadataReads[key]++;
+	if (kind) {
+		s.metadataReadsByKind ??= {};
+		(s.metadataReadsByKind[kind] ??= { origin: 0, coalesced: 0 })[key]++;
+	}
 }
 export function uploadShape(
 	chunks: number,
@@ -90,7 +138,7 @@ export function uploadShape(
 	compressedBytes?: number,
 	prefetchedChunks?: number
 ): void {
-	const s = current.getStore();
+	const s = current.getStore()?.sample;
 	if (s) s.upload = { chunks, rawBytes, compressedBytes, prefetchedChunks };
 }
 
@@ -128,7 +176,7 @@ export function streamObservation(
 	narHash?: string,
 	request?: Request
 ): StreamObserver {
-	const sample = current.getStore();
+	const sample = current.getStore()?.sample;
 	const started = performance.now();
 	const retries = sample?.retries ?? 0;
 	const fallbacks = sample?.loopbackFallbacks ?? 0;
@@ -210,15 +258,15 @@ export function streamObservation(
 }
 
 export function countRetry(): void {
-	const s = current.getStore();
+	const s = current.getStore()?.sample;
 	if (s) s.retries++;
 }
 export function countR2(): void {
-	const s = current.getStore();
+	const s = current.getStore()?.sample;
 	if (s) s.r2++;
 }
 export function countD1(statements: number, results?: Pick<D1Result, 'meta'>[]): void {
-	const s = current.getStore();
+	const s = current.getStore()?.sample;
 	if (!s) return;
 	s.d1 += statements;
 	for (const r of results ?? []) {
@@ -300,7 +348,12 @@ export async function observeRequest(
 		(path.startsWith('/_api/v1/upload-path') || path === '/_api/v1/get-missing-paths')
 			? 1
 			: readSampleRate(env);
-	if (Math.random() * divisor >= 1) return op();
+	const context: RequestContext = {
+		layer,
+		requestId:
+			layer === 'store' ? (request.headers.get(STORE_REQUEST_ID_HEADER) ?? undefined) : undefined
+	};
+	if (Math.random() * divisor >= 1) return current.run(context, op);
 	const sample: Sample = {
 		timings: {},
 		d1: 0,
@@ -315,7 +368,8 @@ export async function observeRequest(
 		d1PrimarySqlMs: 0,
 		d1Attempts: 0
 	};
-	return current.run(sample, async () => {
+	context.sample = sample;
+	return current.run(context, async () => {
 		const start = performance.now();
 		const response = await op();
 		const elapsed = performance.now() - start;
@@ -366,6 +420,7 @@ export async function observeRequest(
 			console.log(
 				JSON.stringify({
 					event: 'nimbus.latency',
+					requestId: context.requestId,
 					route,
 					layer,
 					status: response.status,

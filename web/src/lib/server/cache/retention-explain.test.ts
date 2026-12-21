@@ -40,7 +40,15 @@ describe('explainRetention', () => {
 		expect(r.reasons[0].title).toBe('Protected by atlas, hm-kennan');
 	});
 
-	it('uses last pull, falling back to push time, against the window', () => {
+	it('uses a newer publication even when the previous pull is stale', () => {
+		const result = explainRetention(
+			facts({ retentionDays: 7, createdAt: daysAgo(2), lastAccessedAt: daysAgo(40) })
+		);
+		expect(result.status.label).toBe('Kept');
+		expect(result.reasons[0].detail).toContain('Last pushed 2 days ago');
+	});
+
+	it('uses the latest pull or push against the window', () => {
 		const fresh = explainRetention(
 			facts({ retentionDays: 30, lastAccessedAt: daysAgo(3), createdAt: daysAgo(90) })
 		);

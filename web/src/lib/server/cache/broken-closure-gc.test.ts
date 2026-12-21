@@ -1,7 +1,8 @@
+import { GcDeferred } from './gc-pacing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { testDatabase, memoryBucket } from './test-db';
 vi.mock('./compression', async () => (await import('./test-db')).fakeCompression());
-import { runBrokenClosureGc } from './broken-closure-gc';
+import { runBrokenClosureGc, type BrokenGcProgress } from './broken-closure-gc';
 import { configureCache } from './cache-config';
 import { clearUpstreamsMemo } from './missing-paths';
 import { runGc } from './gc';
@@ -349,3 +350,45 @@ describe('automatic broken closure maintenance', () => {
 		).rejects.toThrow('purge_broken_after_days');
 	});
 });
+
+it.each(['missing', 'recovered', 'transient', 'legacy'])(
+	'refreshes an interrupted two-hour-old queue (%s)',
+	async (kind) => {
+		const f = fixture();
+		await f.observe();
+		f.age();
+		const progress: BrokenGcProgress = {};
+		await expect(
+			runBrokenClosureGc(f.env, f.ctx, {
+				cacheId: 1,
+				progress,
+				checkpoint: async () => {
+					if (progress.pending) throw new GcDeferred(Date.now() + 60_000, 'budget');
+				}
+			})
+		).rejects.toBeInstanceOf(GcDeferred);
+		expect(progress.pending?.checkedAt).toEqual(expect.any(Number));
+		expect(progress.pending?.queue).toEqual([[hash(99)]]);
+		const old = Date.now() - 2 * 3600_000;
+		if (kind === 'legacy') delete progress.pending!.checkedAt;
+		else progress.pending!.checkedAt = old;
+		f.sqlite
+			.prepare('UPDATE broken_reference SET last_checked_at=?')
+			.run(new Date(old).toISOString());
+		f.fetcher.mockClear();
+		if (kind === 'transient') f.fetcher.mockResolvedValue(new Response(null, { status: 503 }));
+		if (kind === 'recovered') f.object(99, []);
+		const result = await runBrokenClosureGc(f.env, f.ctx, {
+			cacheId: 1,
+			progress,
+			checkpoint: async () => {}
+		});
+		expect(progress.pending!.checkedAt).toBeGreaterThan(old);
+		expect(progress.pending!.queue).toEqual([]);
+		expect(f.fetcher).toHaveBeenCalledTimes(kind === 'recovered' ? 0 : 1);
+		const confirmed = kind === 'missing' || kind === 'legacy';
+		expect(result.automatic_objects_removed).toBe(confirmed ? 4 : 0);
+		expect(progress.pending!.plans).toBe(confirmed ? 1 : 0);
+		if (!confirmed) expect(f.sqlite.prepare('SELECT * FROM broken_reference').all()).toEqual([]);
+	}
+);

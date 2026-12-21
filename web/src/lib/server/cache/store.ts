@@ -665,7 +665,7 @@ async function serveRootUpstreamNarInfo(
 		// every client: errorResponse is no-store, so the refusal dies with this
 		// response.
 		if (isUncertain(hit)) {
-			upstreamRefusal(hit === PROBE_REFUSED ? 'probe_budget' : 'upstream_unavailable');
+			upstreamRefusal('outcome', hit === PROBE_REFUSED ? 'probe_budget' : 'upstream_unavailable');
 			return errorResponse(
 				503,
 				hit === PROBE_REFUSED
@@ -686,7 +686,9 @@ async function serveRootUpstreamNarInfo(
 			} catch (error) {
 				// A foreign-signature fallback would still fail for proxy-only clients.
 				// Do not cache it: key access/signing must retry on the next request.
-				upstreamRefusal('signing', { errorType: error instanceof Error ? error.name : 'unknown' });
+				upstreamRefusal('outcome', 'signing', {
+					errorType: error instanceof Error ? error.name : 'unknown'
+				});
 				return errorResponse(503, 'Narinfo signing temporarily unavailable', undefined, {
 					'Retry-After': '60'
 				});
@@ -697,7 +699,9 @@ async function serveRootUpstreamNarInfo(
 		absent.headers.set('Cache-Tag', tag);
 		return withVisibility(absent, true);
 	} catch (error) {
-		upstreamRefusal('lookup_error', { errorType: error instanceof Error ? error.name : 'unknown' });
+		upstreamRefusal('outcome', 'lookup_error', {
+			errorType: error instanceof Error ? error.name : 'unknown'
+		});
 		throw error;
 	}
 }

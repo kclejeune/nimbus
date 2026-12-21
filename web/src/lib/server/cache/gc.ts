@@ -35,6 +35,7 @@ import { runBrokenClosureGc, type BrokenGcProgress } from './broken-closure-gc';
 import { replayPathPurges } from './closure-purge';
 import {
 	GcDeferred,
+	GC_WRITE_BUDGET_ROWS,
 	GcPacer,
 	pacedGcDatabase,
 	gcWorkUnit,
@@ -42,7 +43,8 @@ import {
 	isGcInterrupt,
 	gcResourceDelayMs,
 	gcCheckpoint,
-	gcCheckDeadline
+	gcCheckDeadline,
+	gcRemainingWriteBudget
 } from './gc-pacing';
 
 type Env = App.Platform['env'];
@@ -1011,7 +1013,7 @@ const closureStep = (cte: string): string =>
  */
 /** Column list every doomed-row query selects (objectPurgeTags consumes it). */
 const DOOMED_COLUMNS =
-	'SELECT o.id, o.store_path_hash, (SELECT nar_hash FROM nar WHERE nar.id = o.nar_id) AS nar_hash FROM object o';
+	'SELECT o.id, o.store_path_hash, o.created_at, o.last_accessed_at, o.detached_at, (SELECT nar_hash FROM nar WHERE nar.id = o.nar_id) AS nar_hash FROM object o';
 
 /**
  * Candidate-subgraph reachability for retention: generalizes REAP_DETACHED_SQL
@@ -1027,8 +1029,8 @@ const UNREACHABLE_SQL =
 	'WITH RECURSIVE candidate(id) AS MATERIALIZED (' +
 	'  SELECT id FROM object WHERE cache_id = ?1 AND detached_at IS NOT NULL' +
 	'  UNION ALL' +
-	'  SELECT id FROM object WHERE cache_id = ?1 AND detached_at IS NULL' +
-	'    AND (?2 IS NOT NULL AND COALESCE(last_accessed_at, created_at) < ?2)' +
+	'  SELECT id FROM object INDEXED BY idx_object_cache_created WHERE cache_id = ?1 AND detached_at IS NULL' +
+	'    AND (?2 IS NOT NULL AND created_at < ?2 AND (last_accessed_at IS NULL OR last_accessed_at < ?2))' +
 	'), keep(id) AS (' +
 	'  SELECT c.id FROM candidate c CROSS JOIN object o ON o.id = c.id' +
 	'   WHERE o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
@@ -1036,7 +1038,7 @@ const UNREACHABLE_SQL =
 	'        SELECT 1 FROM object_ref r INDEXED BY idx_object_ref_child' +
 	'          CROSS JOIN object p ON p.id = r.object_id' +
 	'         WHERE r.child_id = c.id AND p.cache_id = ?1 AND p.detached_at IS NULL' +
-	'           AND (?2 IS NULL OR COALESCE(p.last_accessed_at, p.created_at) >= ?2)' +
+	'           AND (?2 IS NULL OR p.created_at >= ?2 OR p.last_accessed_at >= ?2)' +
 	'      )' +
 	'  UNION' +
 	'  SELECT r.child_id FROM keep k' +
@@ -1044,12 +1046,19 @@ const UNREACHABLE_SQL =
 	'    CROSS JOIN object child ON child.id = r.child_id' +
 	'   WHERE r.child_id IS NOT NULL AND child.cache_id = ?1' +
 	'     AND (child.detached_at IS NOT NULL' +
-	'          OR (?2 IS NOT NULL AND COALESCE(child.last_accessed_at, child.created_at) < ?2))' +
-	') ' +
-	'SELECT o.id, o.store_path_hash, (SELECT nar_hash FROM nar WHERE nar.id = o.nar_id) AS nar_hash' +
+	'          OR (?2 IS NOT NULL AND child.created_at < ?2 AND (child.last_accessed_at IS NULL OR child.last_accessed_at < ?2)))' +
+	'), sweep AS MATERIALIZED (' +
+	'SELECT o.id, o.store_path_hash, o.created_at, o.last_accessed_at, o.detached_at, (SELECT nar_hash FROM nar WHERE nar.id = o.nar_id) AS nar_hash' +
 	'  FROM candidate c CROSS JOIN object o ON o.id = c.id' +
 	' WHERE o.id > ?3 AND o.id NOT IN (SELECT id FROM keep)' +
-	' ORDER BY o.id LIMIT ?4';
+	' ORDER BY o.id LIMIT ?4)' +
+	// Estimate table and index writes only for the limited page. Object deletes
+	// touch five indexes plus the detached index if applicable. Edge deletes
+	// touch three plus the resolved index. Clearing child_id updates two indexes.
+	' SELECT s.*, 6 + (s.detached_at IS NOT NULL) +' +
+	' (SELECT 4*COUNT(*) + COUNT(child_id) FROM object_ref WHERE object_id=s.id) +' +
+	' (SELECT 3*COUNT(*) FROM object_ref INDEXED BY idx_object_ref_child WHERE child_id=s.id) AS writes' +
+	' FROM sweep s ORDER BY s.id';
 
 /**
  * Detached objects nothing live can reach: not reachable from any
@@ -1151,7 +1160,7 @@ const OLDEST_TOP_LEVEL_SQL =
 	'   AND NOT EXISTS (' +
 	'     SELECT 1 FROM object_ref r WHERE r.child_id = o.id AND r.object_id <> o.id' +
 	'   )' +
-	' ORDER BY COALESCE(o.last_accessed_at, o.created_at) ASC LIMIT 1';
+	' ORDER BY MAX(o.created_at, COALESCE(o.last_accessed_at, o.created_at)) ASC LIMIT 1';
 
 /** Deduplicated NAR bytes attributed to a cache (distinct nars, summed). */
 const CACHE_SIZE_SQL =
@@ -1251,7 +1260,7 @@ export async function inspectPathAncestors(
 			   SELECT 1 FROM object o
 			    WHERE o.id IN (SELECT id FROM anc) AND o.id <> ?2
 			      AND o.detached_at IS NULL
-			      AND (?5 IS NULL OR COALESCE(o.last_accessed_at, o.created_at) >= ?5)
+			      AND (?5 IS NULL OR o.created_at >= ?5 OR o.last_accessed_at >= ?5)
 			 )`
 		)
 		.bind(
@@ -1294,6 +1303,9 @@ export async function hasUnsyncedObjectRefs(db: D1): Promise<boolean> {
 }
 
 interface DoomedRow {
+	created_at: string;
+	last_accessed_at: string | null;
+	detached_at: string | null;
 	id: number;
 	store_path_hash: string;
 	nar_hash: string | null;
@@ -1406,13 +1418,13 @@ async function reapUnreachable(
 	// Skip the closure CTE when starting a fresh cache sweep and no attached
 	// object is expired. Resumed sweeps (afterId > 0) skip this preflight
 	// because earlier pages may have deleted the last expired attached parents
-	// of a still-remaining detached tail. Preserve exact COALESCE semantics:
-	// revival can reset created_at while retaining an older last_accessed_at.
+	// of a still-remaining detached tail. Range-scan publications first,
+	// then exclude paths pulled within the window.
 	if (work.afterId === 0) {
 		const hasCandidate = await db
 			.prepare(
-				'SELECT 1 FROM object WHERE cache_id = ?1 ' +
-					'AND detached_at IS NULL AND COALESCE(last_accessed_at, created_at) < ?2 LIMIT 1'
+				'SELECT 1 FROM object INDEXED BY idx_object_cache_created WHERE cache_id = ?1 ' +
+					'AND detached_at IS NULL AND created_at < ?2 AND (last_accessed_at IS NULL OR last_accessed_at < ?2) LIMIT 1'
 			)
 			.bind(cacheId, cutoff)
 			.first();
@@ -1424,19 +1436,35 @@ async function reapUnreachable(
 
 	let afterId = work.afterId;
 	for (;;) {
+		let truncated = false;
 		const sweep = await gcGraphWork(db, async () => {
 			const rows = (
-				await db.prepare(UNREACHABLE_SQL).bind(cacheId, cutoff, afterId, GC_SWEEP).all<DoomedRow>()
+				await db
+					.prepare(UNREACHABLE_SQL)
+					.bind(cacheId, cutoff, afterId, GC_SWEEP)
+					.all<DoomedRow & { writes: number }>()
 			).results;
 			if (!dryRun && rows.length) {
-				await deleteObjects(
-					db,
-					rows.map((o) => o.id),
-					cacheId,
-					cacheName
-				);
-				purgeTags?.push(...rows.flatMap((o) => objectPurgeTags(cacheName, o)));
-			}
+				// One receipt (insert and state transition), plus object and edge
+				// writes. Respect remaining write capacity in the current pacing
+				// window while still letting a single high-fanout object make progress.
+				const writeBudget = gcRemainingWriteBudget(db);
+				let writes = 5;
+				for (const [index, row] of rows.entries()) {
+					writes += row.writes;
+					if (index > 0 && writes > writeBudget) {
+						rows.length = index;
+						truncated = true;
+						break;
+					}
+				}
+				const removed = await deleteObjects(db, rows, cacheId, cacheName, {
+					mode: 'retention',
+					cutoff
+				});
+				purgeTags?.push(...removed.flatMap((o) => objectPurgeTags(cacheName, o)));
+				stats.expired_objects_reaped += removed.length;
+			} else stats.expired_objects_reaped += rows.length;
 			return rows;
 		});
 		if (sweep.length === 0) {
@@ -1444,8 +1472,8 @@ async function reapUnreachable(
 			return;
 		}
 		afterId = sweep[sweep.length - 1].id;
-		stats.expired_objects_reaped += sweep.length;
-		if (sweep.length < GC_SWEEP) {
+
+		if (!truncated && sweep.length < GC_SWEEP) {
 			delete progress.retentionWork;
 			return;
 		}
@@ -1482,10 +1510,12 @@ async function evictCacheToBudget(
 			return reapExclusive(db, cache.id, cache.name, victim.store_path_hash, dryRun);
 		});
 		if (!result) break;
+		// A fully guarded victim pauses eviction for this cache until the next run.
 		if (!result.count) break;
 		evicted += result.count;
 		if (dryRun) break;
-		budget.freed(result.bytes);
+		if (result.bytes === null) budget.invalidate();
+		else budget.freed(result.bytes);
 		purgeTags?.push(...result.tags);
 	}
 	return evicted;
@@ -1505,11 +1535,13 @@ async function reapExclusive(
 			.results;
 		const ids = rows.map((r) => r.id);
 		const bytes = dry || !ids.length ? 0 : await narBytesOf(db, ids);
-		if (!dry && ids.length) await deleteObjects(db, ids, cacheId, cacheName);
+		const removed = dry
+			? rows
+			: await deleteObjects(db, rows, cacheId, cacheName, { mode: 'size' });
 		return {
-			count: rows.length,
-			bytes,
-			tags: dry ? [] : rows.flatMap((r) => objectPurgeTags(cacheName, r))
+			count: removed.length,
+			bytes: removed.length === rows.length ? bytes : null,
+			tags: dry ? [] : removed.flatMap((r) => objectPurgeTags(cacheName, r))
 		};
 	});
 }
@@ -1536,6 +1568,10 @@ function sizeBudget(measure: () => Promise<number>, limit: number) {
 		freed(bytes: number): void {
 			size = (size ?? 0) - bytes;
 			estimated = true;
+		},
+		invalidate(): void {
+			size = undefined;
+			estimated = false;
 		}
 	};
 }
@@ -1559,41 +1595,149 @@ async function narBytesOf(db: D1, objectIds: number[]): Promise<number> {
  * not let a retry delete an object that has since been re-pushed. */
 async function deleteObjects(
 	db: D1,
-	ids: number[],
+	rows: DoomedRow[],
 	cacheId: number,
-	cacheName: string
-): Promise<void> {
-	for (let i = 0; i < ids.length; i += PARAM_BATCH) {
-		// Let a slow selection make one atomic batch of progress, then yield.
+	cacheName: string,
+	guard: { mode: 'retention'; cutoff: string } | { mode: 'detached' | 'size' }
+): Promise<DoomedRow[]> {
+	const removed: DoomedRow[] = [];
+	const snapshot = ({ id, created_at, last_accessed_at, detached_at }: DoomedRow) => ({
+		id,
+		created_at,
+		last_accessed_at,
+		detached_at
+	});
+	// Size eviction intentionally removes fresh parents in the selected closure;
+	// carrying all closure snapshots lets the guard detect a revival/touch on a
+	// closure ancestor outside the current page.
+	const closure = guard.mode === 'size' ? JSON.stringify(rows.map(snapshot)) : '[]';
+	for (let i = 0; i < rows.length; i += PARAM_BATCH) {
 		if (i > 0) gcCheckDeadline(db);
+		const page = rows.slice(i, i + PARAM_BATCH);
 		const id = 'gc:' + crypto.randomUUID();
 		const eligible = `SELECT json_extract(j.value,'$.id') FROM path_purge p,json_each(p.objects) j
 			WHERE p.id=?1 AND p.state='pending'`;
-		await dbBatch(db, [
+		// Walk UP from this page through unanchored ancestors via idx_object_ref_child
+		// (stopping at fresh/external anchors so we never traverse the live graph),
+		// detect any concurrent pin, touch, revival, or unsynced parent anywhere in
+		// that ancestor subgraph, and propagate protection back down into this page.
+		const result = await dbBatch<{ id: number }>(db, [
 			db
 				.prepare(
 					`INSERT OR IGNORE INTO path_purge(id,cache_id,cache_name,objects,created_at)
-				SELECT ?1,?2,?3,json_group_array(json_object('id',o.id,'hash',o.store_path_hash,'nar_hash',n.nar_hash)),?4
-				FROM object o LEFT JOIN nar n ON n.id=o.nar_id
-				WHERE o.cache_id=?2 AND o.id IN (SELECT value FROM json_each(?5))`
+				WITH RECURSIVE page AS MATERIALIZED (
+					SELECT o.id, o.store_path_hash, o.nar_id, o.created_at, o.last_accessed_at,
+						   o.detached_at, j.value AS snapshot
+					FROM json_each(?5) j CROSS JOIN object o ON o.id=json_extract(j.value,'$.id')
+					WHERE o.cache_id=?2
+				), closure AS MATERIALIZED (
+					SELECT json_extract(j.value,'$.id') AS id, j.value AS snapshot
+					FROM json_each(?8) j
+				), unsynced_refs(ref_hash) AS MATERIALIZED (
+					SELECT DISTINCT substr(ref.value,1,32)
+					FROM object p NOT INDEXED CROSS JOIN json_each(p.refs) ref
+					WHERE p.id > COALESCE(
+						(SELECT CAST(value AS INTEGER) FROM server_config WHERE key='${REF_SYNC_WATERMARK_KEY}'),
+						(SELECT COALESCE(MAX(object_id),0) FROM object_ref))
+					AND p.cache_id=?2 AND p.detached_at IS NULL
+					AND length(ref.value) >= 32 AND substr(ref.value,1,32) <> p.store_path_hash
+				), anc(id) AS (
+					SELECT id FROM page
+					UNION
+					SELECT p.id
+					FROM anc a
+					CROSS JOIN object_ref r INDEXED BY idx_object_ref_child ON r.child_id=a.id
+					CROSS JOIN object p ON p.id=r.object_id
+					WHERE p.cache_id=?2
+						AND NOT (
+							(?6 <> 'size' AND p.detached_at IS NULL AND
+								(?7 IS NULL OR p.created_at >= ?7 OR (p.last_accessed_at IS NOT NULL AND p.last_accessed_at >= ?7)))
+							OR (?6 = 'size' AND p.detached_at IS NULL AND NOT EXISTS (SELECT 1 FROM closure cl WHERE cl.id=p.id))
+						)
+				), direct_anchor(id) AS (
+					SELECT o.id
+					FROM anc a CROSS JOIN object o ON o.id=a.id
+					LEFT JOIN page pg ON pg.id=o.id
+					LEFT JOIN closure cl ON cl.id=o.id
+					WHERE
+						(pg.id IS NOT NULL AND (
+							o.created_at IS NOT json_extract(pg.snapshot,'$.created_at')
+							OR o.last_accessed_at IS NOT json_extract(pg.snapshot,'$.last_accessed_at')
+							OR o.detached_at IS NOT json_extract(pg.snapshot,'$.detached_at')
+						))
+						OR (cl.id IS NOT NULL AND (
+							o.created_at IS NOT json_extract(cl.snapshot,'$.created_at')
+							OR o.last_accessed_at IS NOT json_extract(cl.snapshot,'$.last_accessed_at')
+							OR o.detached_at IS NOT json_extract(cl.snapshot,'$.detached_at')
+						))
+						OR (?6 <> 'size' AND o.detached_at IS NULL AND
+							(?7 IS NULL OR o.created_at >= ?7 OR (o.last_accessed_at IS NOT NULL AND o.last_accessed_at >= ?7)))
+						OR (?6 = 'size' AND o.detached_at IS NULL AND cl.id IS NULL)
+						OR o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id=?2)
+						OR o.store_path_hash IN (SELECT ref_hash FROM unsynced_refs)
+						OR EXISTS (
+							SELECT 1 FROM object_ref r INDEXED BY idx_object_ref_child
+							CROSS JOIN object p ON p.id=r.object_id
+							WHERE r.child_id=o.id AND p.cache_id=?2 AND p.detached_at IS NULL
+							AND (
+								(?6 <> 'size' AND (?7 IS NULL OR p.created_at >= ?7 OR (p.last_accessed_at IS NOT NULL AND p.last_accessed_at >= ?7)))
+								OR (?6 = 'size' AND NOT EXISTS (SELECT 1 FROM closure cl2 WHERE cl2.id=p.id))
+							)
+						)
+				), protected(id) AS (
+					SELECT id FROM direct_anchor
+					UNION
+					SELECT r.child_id FROM protected k CROSS JOIN object_ref r ON r.object_id=k.id
+					WHERE r.child_id IN (SELECT id FROM anc)
+				)
+				SELECT ?1,?2,?3,json_group_array(json_object(
+					'id',o.id,'hash',o.store_path_hash,'nar_hash',n.nar_hash)),?4
+				FROM page o LEFT JOIN nar n ON n.id=o.nar_id
+				WHERE o.id NOT IN (SELECT id FROM protected) HAVING COUNT(*)>0`
 				)
 				.bind(
 					id,
 					cacheId,
 					cacheName,
 					new Date().toISOString(),
-					JSON.stringify(ids.slice(i, i + PARAM_BATCH))
+					JSON.stringify(page.map(snapshot)),
+					guard.mode,
+					guard.mode === 'retention' ? guard.cutoff : null,
+					closure
 				),
 			db.prepare(`UPDATE object_ref SET child_id=NULL WHERE child_id IN (${eligible})`).bind(id),
 			db.prepare(`DELETE FROM object_ref WHERE object_id IN (${eligible})`).bind(id),
-			db.prepare(`DELETE FROM object WHERE id IN (${eligible})`).bind(id),
+			db.prepare(`DELETE FROM object WHERE id IN (${eligible}) RETURNING id`).bind(id),
 			db
 				.prepare(
 					`UPDATE path_purge SET removed=changes(),state='deleted' WHERE id=?1 AND state='pending'`
 				)
 				.bind(id)
 		]);
+		let pageRemoved: DoomedRow[];
+		if (result[3].results.length > 0) {
+			const deleted = new Set(result[3].results.map((row) => row.id));
+			pageRemoved = page.filter((row) => deleted.has(row.id));
+		} else if ((result[0].meta.changes ?? 0) === 0) {
+			// Recover committed rows if dbBatch retried after an ambiguous commit.
+			const receipt = await dbFirst<{ objects: string; state: string }>(
+				db.prepare('SELECT objects, state FROM path_purge WHERE id=?1').bind(id)
+			);
+			if (receipt?.state === 'deleted') {
+				const ids = new Set((JSON.parse(receipt.objects) as { id: number }[]).map((row) => row.id));
+				pageRemoved = page.filter((row) => ids.has(row.id));
+			} else {
+				pageRemoved = [];
+			}
+		} else {
+			pageRemoved = [];
+		}
+		removed.push(...pageRemoved);
+		// Stop multi-page eviction/detached reaping if any row in this page was
+		// concurrently protected so later pages recompute against the updated graph.
+		if (pageRemoved.length < page.length) break;
 	}
+	return removed;
 }
 
 /** LRU top-level object across all caches, gc_root closures exempt. */
@@ -1609,7 +1753,7 @@ const GLOBAL_OLDEST_TOP_LEVEL_SQL =
 	'   AND NOT EXISTS (' +
 	'     SELECT 1 FROM object_ref r WHERE r.child_id = o.id AND r.object_id <> o.id' +
 	'   )' +
-	' ORDER BY COALESCE(o.last_accessed_at, o.created_at) ASC LIMIT 1';
+	' ORDER BY MAX(o.created_at, COALESCE(o.last_accessed_at, o.created_at)) ASC LIMIT 1';
 
 /**
  * Valid chunk bytes still reachable through some object, i.e. what the orphan
@@ -1675,7 +1819,8 @@ async function globalSizePass(
 		if (!result.count) break;
 		stats.global_evicted_objects += result.count;
 		if (dryRun) return;
-		budget.freed(result.bytes);
+		if (result.bytes === null) budget.invalidate();
+		else budget.freed(result.bytes);
 		purgeTags?.push(...result.tags);
 		gcCheckpoint(db);
 	}
@@ -1980,13 +2125,8 @@ async function reapDetachedForCache(db: D1, cacheId: number, cacheName: string) 
 	return gcGraphWork(db, async () => {
 		const doomed = (await db.prepare(REAP_DETACHED_SQL).bind(cacheId).all<DoomedRow>()).results;
 		if (doomed.length === 0) return { count: 0, tags: [] as string[] };
-		await deleteObjects(
-			db,
-			doomed.map((d) => d.id),
-			cacheId,
-			cacheName
-		);
-		return { count: doomed.length, tags: doomed.flatMap((d) => objectPurgeTags(cacheName, d)) };
+		const removed = await deleteObjects(db, doomed, cacheId, cacheName, { mode: 'detached' });
+		return { count: removed.length, tags: removed.flatMap((d) => objectPurgeTags(cacheName, d)) };
 	});
 }
 

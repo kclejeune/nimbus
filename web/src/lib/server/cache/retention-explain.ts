@@ -121,14 +121,15 @@ export function explainRetention(f: RetentionFacts): RetentionExplanation {
 
 	let atRisk = false;
 
-	// Retention window: fresh = COALESCE(last_accessed_at, created_at) at or
+	// Retention window: fresh = the later of publication and access at or
 	// after the cutoff; an object survives while reachable from any fresh,
 	// live object (itself included).
 	if (f.retentionDays != null) {
-		const lastUsedIso = f.lastAccessedAt ?? f.createdAt;
-		const lastUsed = Date.parse(lastUsedIso);
+		const pushed = Date.parse(f.createdAt);
+		const pulled = f.lastAccessedAt ? Date.parse(f.lastAccessedAt) : -Infinity;
+		const lastUsed = Math.max(pushed, pulled);
 		const cutoff = retentionCutoff(f.now, f.retentionDays);
-		const verb = f.lastAccessedAt ? 'pulled' : 'pushed';
+		const verb = pulled >= pushed ? 'pulled' : 'pushed';
 		if (lastUsed >= cutoff) {
 			const eligible = new Date(lastUsed + f.retentionDays * DAY_MS);
 			reasons.push({
