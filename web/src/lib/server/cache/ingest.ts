@@ -13,6 +13,7 @@
 // last rollup plus live for the tail, and with no rollup yet (UNTIL = '') the
 // tail is simply everything.
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
+import { NAR_FILE_SIZE_EXPR } from './db';
 
 export type Granularity = 'day' | 'week' | 'month';
 
@@ -26,9 +27,7 @@ export interface IngestRow {
 type Queryable = Pick<D1Database | D1DatabaseSession, 'prepare'>;
 
 const FROM = `FROM object o
-	 JOIN nar n ON n.id = o.nar_id
-	 JOIN chunkref cr ON cr.nar_id = n.id
-	 JOIN chunk ch ON ch.id = cr.chunk_id`;
+	 JOIN nar n ON n.id = o.nar_id`;
 
 const UNTIL_KEY = 'ingest_rollup_until';
 /** The rollup's exclusive upper bound (YYYY-MM-DD), '' before the first one. */
@@ -44,8 +43,8 @@ function days(bound: '' | '>=' | '<'): string {
 	const tailBound = bound ? `AND o.created_at ${bound} ?1` : '';
 	return `SELECT day, paths, bytes FROM ingest_day WHERE day < ${UNTIL} ${rollupBound}
 	 UNION ALL
-	 SELECT date(o.created_at) AS day, COUNT(DISTINCT o.id) AS paths,
-	        COALESCE(SUM(ch.file_size), 0) AS bytes
+	 SELECT date(o.created_at) AS day, COUNT(*) AS paths,
+	        COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0) AS bytes
 	 ${FROM}
 	 WHERE o.cache_id IN (SELECT id FROM cache) AND o.created_at >= ${UNTIL} ${tailBound}
 	 GROUP BY day`;
@@ -100,8 +99,9 @@ export async function refreshIngestRollup(db: D1Database, now = new Date()): Pro
 		db
 			.prepare(
 				`INSERT INTO ingest_day (day, paths, bytes)
-				 SELECT date(o.created_at), COUNT(DISTINCT o.id), COALESCE(SUM(ch.file_size), 0)
-				 ${FROM}
+				 SELECT date(o.created_at), COUNT(*), COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0)
+				 FROM object o
+				 JOIN nar n ON n.id = o.nar_id
 				 WHERE o.created_at < ?1
 				 GROUP BY 1`
 			)

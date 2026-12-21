@@ -14,6 +14,15 @@ export class UpstreamCooldown {
 		this.states.clear();
 	}
 
+	/** Whether `key` is currently inside a cooldown or active recovery probe
+	 * without opening a new probe or mutating state. */
+	isCoolingDown(key: string): boolean {
+		const state = this.states.get(key);
+		if (!state) return false;
+		const now = Date.now();
+		return state.until > now || state.probeUntil > now;
+	}
+
 	/** `unavailable` is both the op's failure result and what a cooling-down
 	 * upstream returns without running op; anything else counts as healthy. */
 	async run<T>(

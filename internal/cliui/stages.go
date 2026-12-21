@@ -3,6 +3,7 @@ package cliui
 import (
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"charm.land/bubbles/v2/progress"
@@ -14,6 +15,7 @@ import (
 // Stages shows a themed spinner for work with an unknown total. Redirected
 // output uses plain lines, keeping logs and separate JSON reports usable.
 type Stages struct {
+	mu      sync.Mutex
 	out     io.Writer
 	program *Program
 }
@@ -40,7 +42,9 @@ func (p *Stages) Stage(label string) {
 	if p.program != nil {
 		p.program.Send(stageLabelMsg(label))
 	} else {
+		p.mu.Lock()
 		fmt.Fprintln(p.out, label)
+		p.mu.Unlock()
 	}
 }
 
@@ -50,7 +54,9 @@ func (p *Stages) Progress(label string, completed, total int) {
 	if p.program != nil {
 		p.program.Send(stageProgressMsg{label: label, completed: completed, total: total})
 	} else {
+		p.mu.Lock()
 		fmt.Fprintln(p.out, label)
+		p.mu.Unlock()
 	}
 }
 

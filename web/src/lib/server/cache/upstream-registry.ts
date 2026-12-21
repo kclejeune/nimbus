@@ -148,6 +148,21 @@ export async function setUpstreamPositions(
  * identity: every cached verdict recorded under it is wiped so reads and
  * push filtering re-probe under the new identity.
  */
+const UPSTREAM_CHECK_DELETE_BATCH = 2_000;
+
+async function deleteUpstreamChecksBatched(db: D1, upstreamId: number): Promise<void> {
+	for (;;) {
+		const res = await db
+			.prepare(
+				'DELETE FROM upstream_check WHERE rowid IN ' +
+					'(SELECT rowid FROM upstream_check WHERE upstream_id = ?1 LIMIT ?2)'
+			)
+			.bind(upstreamId, UPSTREAM_CHECK_DELETE_BATCH)
+			.run();
+		if ((res.meta?.changes ?? 0) < UPSTREAM_CHECK_DELETE_BATCH) break;
+	}
+}
+
 export async function updateUpstream(
 	db: D1,
 	id: number,
@@ -158,7 +173,15 @@ export async function updateUpstream(
 		.prepare('SELECT url, public_key FROM upstream WHERE id = ?1')
 		.bind(id)
 		.first<{ url: string; public_key: string }>();
-	await db
+	const identityChanged =
+		before !== null && (before.url !== input.url || before.public_key !== input.publicKey);
+	if (identityChanged) {
+		// Drain old verdicts before flipping the identity so an interrupted delete
+		// still sees the old identity on retry; include one final delete inside
+		// the update transaction to sweep any concurrent write in the gap.
+		await deleteUpstreamChecksBatched(db, id);
+	}
+	const updateStmt = db
 		.prepare(
 			'UPDATE upstream SET url = ?2, public_key = ?3, ttl = ?4, default_mode = ?5, enforced = ?6, ' +
 				'nix_default = ?7 WHERE id = ?1'
@@ -171,10 +194,14 @@ export async function updateUpstream(
 			input.defaultMode,
 			input.enforced ? 1 : 0,
 			input.nixDefault ? 1 : 0
-		)
-		.run();
-	if (before && (before.url !== input.url || before.public_key !== input.publicKey)) {
-		await db.prepare('DELETE FROM upstream_check WHERE upstream_id = ?1').bind(id).run();
+		);
+	if (identityChanged) {
+		await db.batch([
+			db.prepare('DELETE FROM upstream_check WHERE upstream_id = ?1').bind(id),
+			updateStmt
+		]);
+	} else {
+		await updateStmt.run();
 	}
 	clearUpstreamsMemo();
 	await purgeUpstreamEdge(db, opts.ctx);
@@ -185,9 +212,10 @@ export async function deleteUpstream(
 	id: number,
 	opts: { ctx?: ExecutionContext } = {}
 ): Promise<void> {
+	await deleteUpstreamChecksBatched(db, id);
 	await db.batch([
-		db.prepare('DELETE FROM cache_upstream WHERE upstream_id = ?1').bind(id),
 		db.prepare('DELETE FROM upstream_check WHERE upstream_id = ?1').bind(id),
+		db.prepare('DELETE FROM cache_upstream WHERE upstream_id = ?1').bind(id),
 		db.prepare('DELETE FROM upstream WHERE id = ?1').bind(id)
 	]);
 	clearUpstreamsMemo();

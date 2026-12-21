@@ -422,7 +422,8 @@ export function cacheInfo(cache: db.CacheRow, baseUrl: string): object {
 		worker_capabilities: {
 			preamble_nar_info: true,
 			server_signing: true,
-			server_compression: true
+			server_compression: true,
+			client_zstd_upload: true
 		}
 	};
 }

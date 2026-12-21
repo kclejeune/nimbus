@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/spf13/cobra"
 
 	"github.com/kclejeune/nimbus/internal/api"
+	"github.com/kclejeune/nimbus/internal/fanout"
 	"github.com/kclejeune/nimbus/internal/nix"
 )
 
@@ -129,14 +131,23 @@ func (r closurePurger) run(ctx context.Context, apply bool) error {
 	for i, path := range missing {
 		hashes[i] = nix.HashPart(path)
 	}
-	var groups []purgeGroup
-	for start := 0; start < len(hashes); start += 100 {
-		planned, err := r.planGroups(ctx, hashes[start:min(start+100, len(hashes))], p)
-		if err != nil {
-			return err
-		}
-		groups = append(groups, planned...)
+	const (
+		purgePlanBatch       = 100
+		purgePlanConcurrency = 4
+	)
+	batches, err := fanout.Batches(
+		ctx,
+		len(hashes),
+		purgePlanBatch,
+		purgePlanConcurrency,
+		func(ctx context.Context, start, end int) ([]purgeGroup, error) {
+			return r.planGroups(ctx, hashes[start:end], p)
+		},
+	)
+	if err != nil {
+		return err
 	}
+	groups := slices.Concat(batches...)
 	p.close()
 	seen := make(map[int64]bool)
 	removable, blocked := 0, 0

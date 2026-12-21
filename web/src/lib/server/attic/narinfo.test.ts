@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { addNarInfoSignature, buildNarInfo, narInfoSignatureValid, parseNarInfo } from './narinfo';
+import {
+	addNarInfoSignature,
+	buildNarInfo,
+	buildNarInfoWithStatus,
+	narInfoSignatureValid,
+	parseNarInfo
+} from './narinfo';
 import { extractPublicKey, generateKeypair } from './signing';
 
 const object = {
@@ -23,6 +29,27 @@ describe('buildNarInfo signing', () => {
 		expect(asProxy).toContain('Sig: cache.kclj.io-1:');
 		expect(asProxy).not.toContain('Sig: cache-x:');
 		expect(asProxy).not.toContain('upstream-key');
+	});
+
+	it('signs bare-hex nar_hash rows cleanly and flags non-round-tripping legacy refs', async () => {
+		const keypair = await generateKeypair('cache.kclj.io-1');
+		const bareHex = await buildNarInfoWithStatus(
+			object,
+			{ ...nar, nar_hash: 'b'.repeat(64) },
+			chunks,
+			keypair
+		);
+		expect(bareHex.signed).toBe(true);
+		expect(await narInfoSignatureValid(bareHex.text, extractPublicKey(keypair))).toBe(true);
+
+		const badRef = await buildNarInfoWithStatus(
+			{ ...object, refs: JSON.stringify(['dep with space']) },
+			nar,
+			chunks,
+			keypair
+		);
+		expect(badRef.signed).toBe(false);
+		expect(await narInfoSignatureValid(badRef.text, extractPublicKey(keypair))).toBe(false);
 	});
 });
 

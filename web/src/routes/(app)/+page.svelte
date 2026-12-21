@@ -96,11 +96,19 @@
 </script>
 
 <Page>
+	{#if data.dataUnavailable}<p
+			role="status"
+			class="my-4 rounded-lg border border-warning/30 p-3 text-sm text-warning"
+		>
+			Some display data could not be refreshed. Recent values are shown where available; other
+			details are unavailable. Retry shortly.
+		</p>{/if}
 	<PageHeader title="Overview">
 		{#snippet description()}
 			{#if data.statsAt}
-				Storage as of last GC, <span title={data.statsAt}>{formatRelativeTime(data.statsAt)}</span
-				>.{:else}Live storage totals.{/if}
+				Storage as of last GC, <span title={data.statsAt}>
+					{formatRelativeTime(data.statsAt)}
+				</span>.{:else}Live storage totals.{/if}
 		{/snippet}
 	</PageHeader>
 
@@ -148,9 +156,9 @@
 							{/if}
 						</div>
 						{#if step.href && !step.done}
-							<Button size="sm" variant={current ? 'default' : 'outline'} href={step.href}
-								>{step.action}</Button
-							>
+							<Button size="sm" variant={current ? 'default' : 'outline'} href={step.href}>
+								{step.action}
+							</Button>
 						{/if}
 					</li>
 				{/each}
@@ -293,15 +301,18 @@
 							<a
 								href="/caches/{encodeURIComponent(p.cache)}"
 								class="hidden font-mono text-[0.8125rem] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:inline"
-								>{p.cache}</a
 							>
-							<span class="w-20 text-right font-mono text-[0.8125rem] tabular-nums"
-								>{formatBytes(p.narSize)}</span
-							>
+								{p.cache}
+							</a>
+							<span class="w-20 text-right font-mono text-[0.8125rem] tabular-nums">
+								{formatBytes(p.narSize)}
+							</span>
 							<span
 								class="w-20 text-right text-xs whitespace-nowrap text-muted-foreground"
-								title={p.createdAt}>{formatRelativeTime(p.createdAt)}</span
+								title={p.createdAt}
 							>
+								{formatRelativeTime(p.createdAt)}
+							</span>
 						</li>
 					{/each}
 				</ul>

@@ -7,6 +7,7 @@ import { buildQueries, WINDOWS, type WindowKey } from './query';
 import { summarize, type Observability, type RawResults } from './parse';
 import { fixtureResults } from './fixtures';
 import { AsyncMemo } from '$lib/server/cache/async-memo';
+import { mapConcurrent } from '$lib/server/cache/platform';
 
 type Env = App.Platform['env'];
 
@@ -79,14 +80,50 @@ async function queryObservability(env: Env, windowKey: WindowKey): Promise<Obser
 		return ((await response.json()) as { data: unknown[] }).data;
 	};
 
+	const edgeCache =
+		typeof caches !== 'undefined' && 'default' in caches
+			? (caches as unknown as { default: Cache }).default
+			: undefined;
+	const cacheReq = new Request(
+		`https://observability.internal/v1/${encodeURIComponent(env.CF_ACCOUNT_ID)}/${windowKey}`
+	);
+	if (edgeCache) {
+		try {
+			const hit = await edgeCache.match(cacheReq);
+			if (hit?.ok) return (await hit.json()) as ObservabilityResult;
+		} catch {
+			/* Edge cache miss or unavailable — query AE directly. */
+		}
+	}
+
 	try {
-		// One result per query, under the query's own key.
-		const results = Object.fromEntries(
-			await Promise.all(
-				Object.entries(queries).map(async ([key, sql]) => [key, await run(sql)] as const)
-			)
-		) as unknown as RawResults;
-		return { status: 'ok', data: summarize(w, results), sample: false };
+		// Cap concurrent AE fetches to Workers' 6-connection outbound pool.
+		const entries = Object.entries(queries);
+		const pairs = await mapConcurrent(
+			entries,
+			6,
+			async ([key, sql]) => [key, await run(sql)] as const
+		);
+		const results = Object.fromEntries(pairs) as unknown as RawResults;
+		const payload: ObservabilityResult = {
+			status: 'ok',
+			data: summarize(w, results),
+			sample: false
+		};
+		if (edgeCache) {
+			await edgeCache
+				.put(
+					cacheReq,
+					new Response(JSON.stringify(payload), {
+						headers: {
+							'Content-Type': 'application/json',
+							'Cache-Control': `public, max-age=${Math.floor(FRESH_MS[windowKey] / 1000)}`
+						}
+					})
+				)
+				.catch(() => {});
+		}
+		return payload;
 	} catch (e) {
 		console.warn(`observability query failed: ${e}`);
 		return { status: 'error', message: e instanceof Error ? e.message : String(e) };

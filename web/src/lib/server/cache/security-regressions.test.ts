@@ -47,7 +47,7 @@ describe('audit security regressions', () => {
 		ATTIC_DB: fixture.db,
 		CACHE_BUCKET: {
 			put: async () => ({}),
-			get: async () => ({ body: new Response(raw).body }),
+			get: async () => ({ body: new Response(raw).body, size: raw.byteLength }),
 			head: async () => ({})
 		}
 	} as unknown as App.Platform['env'];
@@ -395,6 +395,7 @@ describe('audit security regressions', () => {
 			if (failure === 'damaged') objects.set(rowKey(), new Uint8Array([9, 9, 9]));
 			if (failure === 'transfer') {
 				vi.spyOn(bucket, 'get').mockImplementation(async () => ({
+					size: raw.byteLength,
 					body: new ReadableStream<Uint8Array>({
 						start(controller) {
 							controller.error(new Error('transfer interrupted'));

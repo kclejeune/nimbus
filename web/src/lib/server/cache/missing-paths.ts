@@ -1,3 +1,4 @@
+import { upstreamRefusal } from './upstream-refusal';
 // POST /_api/v1/get-missing-paths, ported from the Rust worker and extended
 // with upstream filtering: paths already fetchable from an enabled upstream
 // binary cache are not reported as missing, so clients never push them here.
@@ -169,20 +170,6 @@ export async function findExistingPaths(
 	return existing;
 }
 
-/** Whether an upstream_check row is still trusted, per verdict-kind cutoff. */
-function verdictFresh(
-	row: { present: number; checked_at: string },
-	presentTtlSecs: number
-): boolean {
-	const checkedAt = Date.parse(row.checked_at);
-	// Lazy revalidation: a "present" verdict older than the upstream's TTL is
-	// treated as unknown, so the next use re-probes. Together with the matching
-	// edge max-age this replaces cron-driven re-validation — an upstream that
-	// GC'd an entry is noticed within one TTL of the next request for it.
-	if (row.present === VERDICT_ABSENT) return checkedAt >= Date.now() - ABSENT_RECHECK_MS;
-	return checkedAt >= Date.now() - presentTtlSecs * 1000;
-}
-
 /** Cached verdicts for every upstream in one batch. Combining upstream ids
  * in each hash window avoids repeating its JSON and one D1 call per upstream;
  * the (upstream_id, store_path_hash) primary key still bounds every lookup. */
@@ -267,12 +254,29 @@ async function serveVerdicts(
 
 type VerdictRow = { upstream_id: number; present: number; checked_at: string };
 
-/** The rows still fresh for one of `upstreams`. */
+/** The rows still fresh for one of `upstreams`. Compares RFC3339 timestamps
+ * lexically when formatted with 'T' (all production writes), falling back to
+ * Date.parse for legacy SQLite `datetime()` strings. */
 function freshRows<R extends VerdictRow>(rows: R[], upstreams: Upstream[]): R[] {
-	const ttlById = new Map(upstreams.map((u) => [u.id, upstreamTtlSecs(u)]));
+	const now = Date.now();
+	const absentCutoffMs = now - ABSENT_RECHECK_MS;
+	const absentCutoffIso = new Date(absentCutoffMs).toISOString();
+	const cutoffById = new Map(
+		upstreams.map((u) => {
+			const ms = now - upstreamTtlSecs(u) * 1000;
+			return [u.id, { ms, iso: new Date(ms).toISOString() }] as const;
+		})
+	);
 	return rows.filter((row) => {
-		const ttlSecs = ttlById.get(row.upstream_id);
-		return ttlSecs !== undefined && verdictFresh(row, ttlSecs);
+		const cutoff = cutoffById.get(row.upstream_id);
+		if (!cutoff) return false;
+		const isIso = row.checked_at.includes('T');
+		if (row.present === VERDICT_ABSENT) {
+			return isIso
+				? row.checked_at >= absentCutoffIso
+				: Date.parse(row.checked_at) >= absentCutoffMs;
+		}
+		return isIso ? row.checked_at >= cutoff.iso : Date.parse(row.checked_at) >= cutoff.ms;
 	});
 }
 
@@ -318,15 +322,10 @@ function verdictStmts(
 	verdicts: { hash: string; verdict: Verdict }[],
 	now: string
 ): D1PreparedStatement[] {
-	// 4 bind params per row, stay under D1's 100-param limit.
-	const ROWS_PER_STMT = 24;
+	const ROWS_PER_STMT = 500;
 	const stmts: D1PreparedStatement[] = [];
 	for (let i = 0; i < verdicts.length; i += ROWS_PER_STMT) {
-		const batch = verdicts.slice(i, i + ROWS_PER_STMT);
-		const values = batch.map(
-			(_, j) => `(?${j * 4 + 1}, ?${j * 4 + 2}, ?${j * 4 + 3}, ?${j * 4 + 4})`
-		);
-		const params = batch.flatMap((v) => [upstreamId, v.hash, v.verdict, now]);
+		const batch = verdicts.slice(i, i + ROWS_PER_STMT).map((v) => ({ h: v.hash, v: v.verdict }));
 		stmts.push(
 			db
 				.prepare(
@@ -335,11 +334,12 @@ function verdictStmts(
 					// too; neither updated column is indexed, so this touches the
 					// table row alone.
 					'INSERT INTO upstream_check (upstream_id, store_path_hash, present, checked_at) ' +
-						`VALUES ${values.join(', ')} ` +
+						"SELECT ?1, json_extract(j.value, '$.h'), CAST(json_extract(j.value, '$.v') AS INTEGER), ?2 " +
+						'FROM json_each(?3) j WHERE true ' +
 						'ON CONFLICT (upstream_id, store_path_hash) DO UPDATE SET ' +
 						'present = excluded.present, checked_at = excluded.checked_at'
 				)
-				.bind(...params)
+				.bind(upstreamId, now, JSON.stringify(batch))
 		);
 	}
 	return stmts;
@@ -390,11 +390,17 @@ export const isUncertain = (value: unknown): value is UpstreamUncertain =>
 /** Charge each outbound fetch against both per-IP and colo-wide budgets. */
 async function takeProbeBudget(guard: ProbeGuard | undefined): Promise<boolean> {
 	if (!guard) return true;
-	const success =
-		(await takeBudget(guard.env.UPSTREAM_PROBE_LIMITER, `probe:${guard.ip ?? 'unknown'}`)) &&
-		(await takeBudget(guard.env.UPSTREAM_GLOBAL_LIMITER, 'probe'));
-	if (!success) recordGuard(guard.env, 'probe');
-	return success;
+	const perIp = await takeBudget(
+		guard.env.UPSTREAM_PROBE_LIMITER,
+		`probe:${guard.ip ?? 'unknown'}`
+	);
+	if (!perIp) {
+		recordGuard(guard.env, 'probe');
+		return false;
+	}
+	const global = await takeBudget(guard.env.UPSTREAM_GLOBAL_LIMITER, 'probe');
+	if (!global) recordGuard(guard.env, 'probe');
+	return global;
 }
 
 async function takeVerdictBudget(env: Env, verdict: Verdict): Promise<boolean> {
@@ -624,6 +630,13 @@ export async function filterUpstreamPaths(
 		const cached = verdictsByUpstream.get(upstream.id) ?? new Map<string, Verdict>();
 		const unknown = remaining.filter((h) => !cached.has(h));
 
+		// Skip an upstream currently in cooldown without burning probeBudget
+		// or rate-limiter tokens; leave its unknown paths deferred.
+		if (upstreamHealth.isCoolingDown(healthKey(upstream))) {
+			for (const hash of unknown) deferred.add(hash);
+			continue;
+		}
+
 		const toProbe = unknown.slice(0, probeBudget);
 		probeBudget -= toProbe.length;
 		// Rolling admission: a resolved probe immediately admits the next hash
@@ -697,10 +710,19 @@ export async function fetchUpstreamNarInfo(
 		upstream: Upstream
 	): Promise<{ text: string; upstream: Upstream } | null | UpstreamUncertain> => {
 		try {
-			if (!(await takeProbeBudget(guard))) return PROBE_REFUSED;
-			return await upstreamHealth.run(
+			if (upstreamHealth.isCoolingDown(healthKey(upstream))) {
+				upstreamRefusal('circuit_open', { upstreamId: upstream.id });
+				return UPSTREAM_UNAVAILABLE;
+			}
+			if (!(await takeProbeBudget(guard))) {
+				upstreamRefusal('probe_budget', { upstreamId: upstream.id });
+				return PROBE_REFUSED;
+			}
+			let probed = false;
+			const result = await upstreamHealth.run(
 				healthKey(upstream),
 				async (): Promise<{ text: string; upstream: Upstream } | null | UpstreamUncertain> => {
+					probed = true;
 					const res = await probeFetch(`${upstream.url}/${storePathHash}.narinfo`);
 					// Error bodies still occupy a connection until consumed or cancelled.
 					if (res.status !== 200) await res.body?.cancel();
@@ -713,28 +735,37 @@ export async function fetchUpstreamNarInfo(
 						// own. The ABSENT case always differs from the cached verdict —
 						// known-absent upstreams were filtered out of the candidates.
 						const parsed = parseNarInfo(text);
-						if ((parsed?.storePath.split('/').pop() ?? '').slice(0, 32) !== storePathHash)
+						if ((parsed?.storePath.split('/').pop() ?? '').slice(0, 32) !== storePathHash) {
+							upstreamRefusal('invalid_narinfo', { upstreamId: upstream.id });
 							return UPSTREAM_UNAVAILABLE;
+						}
 						const fresh = await classifyNarinfo(upstream, text);
 						if (cached.get(upstream.id) !== fresh) {
 							recordVerdictDeferred(db, ctx, upstream.id, storePathHash, fresh, guard?.env);
 						}
 						if (fresh !== VERDICT_ABSENT) return { text, upstream };
+						upstreamRefusal('signature', { upstreamId: upstream.id });
 					} else if (res.status === 404) {
 						recordVerdictDeferred(db, ctx, upstream.id, storePathHash, VERDICT_ABSENT, guard?.env);
 					} else {
 						// Unexpected status (rate limit, block, outage): worth surfacing,
 						// since the caller silently treats it as a miss.
-						console.warn(`upstream ${upstream.url} returned ${res.status} for ${storePathHash}`);
+						upstreamRefusal('http_status', { upstreamId: upstream.id, status: res.status });
 						return UPSTREAM_UNAVAILABLE;
 					}
 					return null;
 				},
 				UPSTREAM_UNAVAILABLE
 			);
+			if (!probed && result === UPSTREAM_UNAVAILABLE)
+				upstreamRefusal('circuit_open', { upstreamId: upstream.id });
+			return result;
 		} catch (e) {
 			// transient upstream trouble: fall through to the next upstream
-			console.warn(`upstream ${upstream.url} fetch failed for ${storePathHash}: ${e}`);
+			upstreamRefusal('network_or_timeout', {
+				upstreamId: upstream.id,
+				errorType: e instanceof Error ? e.name : 'unknown'
+			});
 			return UPSTREAM_UNAVAILABLE;
 		}
 	};
@@ -807,6 +838,7 @@ export async function findUpstreamNar(
 	// No signature check on NARs: the client verifies the downloaded bytes
 	// against the NarHash of the (signature-checked) narinfo that named them.
 	const inFlight = unknowns.map(async (upstream) => {
+		if (upstreamHealth.isCoolingDown(healthKey(upstream))) return UPSTREAM_UNAVAILABLE;
 		if (!(await takeProbeBudget(guard))) return PROBE_REFUSED;
 		const probed = await probeUpstream(upstream, key);
 		if (probed !== null) {

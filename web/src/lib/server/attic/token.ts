@@ -54,9 +54,15 @@ interface RawClaims {
 	[NIMBUS_CLAIM_NAMESPACE]?: { gc?: unknown; ct?: unknown };
 }
 
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
 export function base64urlDecode(s: string): Uint8Array {
 	const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4);
-	return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
 }
 
 function flag(v: unknown): boolean {
@@ -71,7 +77,7 @@ export interface VerifyKeys {
 
 async function importRs256Key(pubkeyBase64: string): Promise<CryptoKey> {
 	let der = Uint8Array.from(atob(pubkeyBase64), (c) => c.charCodeAt(0));
-	const text = new TextDecoder().decode(der);
+	const text = TEXT_DECODER.decode(der);
 	if (text.includes('-----BEGIN')) {
 		const inner = text.replace(/-----[A-Z ]+-----/g, '').replace(/\s+/g, '');
 		der = Uint8Array.from(atob(inner), (c) => c.charCodeAt(0));
@@ -120,10 +126,10 @@ export async function verifyAtticToken(
 	const parts = token.split('.');
 	if (parts.length !== 3) throw new Error('Malformed JWT');
 	const [headerB64, payloadB64, sigB64] = parts;
-	const signedData = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+	const signedData = TEXT_ENCODER.encode(`${headerB64}.${payloadB64}`);
 	const signature = base64urlDecode(sigB64);
 
-	const header = JSON.parse(new TextDecoder().decode(base64urlDecode(headerB64)));
+	const header = JSON.parse(TEXT_DECODER.decode(base64urlDecode(headerB64)));
 
 	let valid: boolean;
 	if (header.alg === 'HS256' && keys.hs256SecretBase64) {
@@ -147,7 +153,7 @@ export async function verifyAtticToken(
 	}
 	if (!valid) throw new Error('Invalid JWT signature');
 
-	const claims: RawClaims = JSON.parse(new TextDecoder().decode(base64urlDecode(payloadB64)));
+	const claims: RawClaims = JSON.parse(TEXT_DECODER.decode(base64urlDecode(payloadB64)));
 
 	const now = Math.floor(Date.now() / 1000);
 	if (typeof claims.exp === 'number' && now > claims.exp + CLOCK_LEEWAY_SECONDS) {
@@ -198,6 +204,7 @@ const PATTERN_REGEX_CACHE_MAX = 500;
 /** Glob match with `*` (any run) and `?` (single char), like attic's wildmatch. */
 export function patternMatches(pattern: string, name: string): boolean {
 	if (pattern === name) return true;
+	if (!pattern.includes('*') && !pattern.includes('?')) return false;
 	let regex = patternRegexCache.get(pattern);
 	if (!regex) {
 		regex = new RegExp(

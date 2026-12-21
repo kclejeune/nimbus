@@ -161,6 +161,15 @@ export async function buildNarInfo(
 	chunks: NarInfoChunk[],
 	keypair: string | null
 ): Promise<string> {
+	return (await buildNarInfoWithStatus(object, nar, chunks, keypair)).text;
+}
+
+export async function buildNarInfoWithStatus(
+	object: NarInfoObject,
+	nar: NarInfoNar,
+	chunks: NarInfoChunk[],
+	keypair: string | null
+): Promise<{ text: string; signed: boolean }> {
 	const lines: string[] = [];
 
 	lines.push(`StorePath: ${object.store_path}`);
@@ -183,12 +192,11 @@ export async function buildNarInfo(
 		lines.push(`FileSize: ${fileSize}`);
 	}
 
-	if (HEX64.test(hashForUrl)) {
-		lines.push(`NarHash: ${convertHashToBase32(`sha256:${hashForUrl}`)}`);
-	} else {
-		// 52-char values are already base32; anything else passes through for debuggability.
-		lines.push(`NarHash: sha256:${hashForUrl}`);
-	}
+	const narHashFormatted = HEX64.test(hashForUrl)
+		? convertHashToBase32(`sha256:${hashForUrl}`)
+		: `sha256:${hashForUrl}`;
+	// 52-char values are already base32; anything else passes through for debuggability.
+	lines.push(`NarHash: ${narHashFormatted}`);
 	lines.push(`NarSize: ${nar.nar_size}`);
 
 	const references = parseJsonArray(object.refs);
@@ -206,15 +214,28 @@ export async function buildNarInfo(
 	// pushed paths often carry signatures from foreign keys (e.g. an upstream
 	// cache), but clients only trust this cache's public key.
 	const storedSigs = () => parseJsonArray(object.sigs).map((sig) => `Sig: ${sig}`);
+	let signed = false;
 	if (keypair) {
 		try {
 			const fingerprint = computeFingerprint(
 				object.store_path,
-				nar.nar_hash,
+				narHashFormatted,
 				nar.nar_size,
 				references
 			);
-			lines.push(`Sig: ${await signMessage(keypair, fingerprint)}`);
+			const sig = await signMessage(keypair, fingerprint);
+			lines.push(`Sig: ${sig}`);
+			// Only report cacheable signing when the rendered narinfo fields
+			// round-trip identically through parseNarInfo (guards legacy rows
+			// with embedded whitespace in store_path or references).
+			signed =
+				object.store_path.length > 0 &&
+				!/\s/.test(object.store_path) &&
+				!/\s/.test(narHashFormatted) &&
+				Number.isSafeInteger(nar.nar_size) &&
+				nar.nar_size >= 0 &&
+				references.every((r) => r.length > 0 && !/\s/.test(r)) &&
+				!/\s/.test(sig);
 		} catch (e) {
 			// Unsigned narinfo is still valid; fall back to any stored sigs.
 			console.warn(`Failed to sign narinfo: ${e}`);
@@ -228,5 +249,5 @@ export async function buildNarInfo(
 		lines.push(`CA: ${object.ca}`);
 	}
 
-	return lines.join('\n') + '\n';
+	return { text: lines.join('\n') + '\n', signed };
 }

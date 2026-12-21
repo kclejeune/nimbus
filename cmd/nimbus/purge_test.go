@@ -125,3 +125,71 @@ func TestPurgePlansByDefaultAndExcludesUnverifiedAndProtectedPaths(t *testing.T)
 		})
 	}
 }
+
+func TestPurgeParallelPlanningPreservesOrder(t *testing.T) {
+	const total = 250
+	refs := make([]api.UncoveredReference, total)
+	for i := range total {
+		h := fmt.Sprintf("%032d", i+1)
+		refs[i] = api.UncoveredReference{Hash: h, StorePath: "/nix/store/" + h + "-dep"}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_api/v1/cache-integrity/test":
+			_ = json.NewEncoder(w).Encode(api.IntegrityPage{References: refs})
+		case "/_api/v1/cache-integrity/test/check":
+			var body struct {
+				Hashes []string `json:"hashes"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(api.ReferenceStatus{Missing: body.Hashes})
+		case "/_api/v1/cache-integrity/test/purge-plan":
+			var body struct {
+				Hashes []string `json:"hashes"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			var objs []api.PurgeTarget
+			for _, h := range body.Hashes {
+				var id int64
+				_, _ = fmt.Sscanf(h, "%d", &id)
+				objs = append(objs, api.PurgeTarget{
+					ID:        id,
+					Hash:      h,
+					StorePath: "/nix/store/" + h + "-dep",
+					NarID:     id,
+					CreatedAt: "2026-07-01T00:00:00Z",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(api.PurgePlan{Objects: objs})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	var out, progress bytes.Buffer
+	err := (closurePurger{
+		client:   api.New(server.URL, "token"),
+		cache:    "test",
+		out:      &out,
+		progress: &progress,
+	}).run(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotOrder []string
+	for line := range strings.SplitSeq(out.String(), "\n") {
+		if rest, ok := strings.CutPrefix(line, "remove\t"); ok {
+			gotOrder = append(gotOrder, rest)
+		}
+	}
+	if len(gotOrder) != total {
+		t.Fatalf("planned %d paths, want %d", len(gotOrder), total)
+	}
+	for i, want := range refs {
+		if gotOrder[i] != want.StorePath {
+			t.Fatalf("order mismatch at %d: got %s, want %s", i, gotOrder[i], want.StorePath)
+		}
+	}
+}

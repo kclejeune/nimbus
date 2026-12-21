@@ -101,6 +101,7 @@ describe('FastCDC differential corpus (Go twin: internal/chunker/differential_te
 			}
 			for (const ch of chunks) {
 				expect(ch.length).toBeLessThanOrEqual(16 * MiB);
+				expect(ch.buffer).toBe(data.buffer);
 			}
 			expect(await boundaryDigest(chunks)).toBe(c.digest);
 		});

@@ -57,6 +57,13 @@
       "when": 1792545408332,
       "tag": "0007_lock-admin-bootstrap",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796928791274,
+      "tag": "0008_perf-indexes",
+      "breakpoints": true
     }
   ]
 }

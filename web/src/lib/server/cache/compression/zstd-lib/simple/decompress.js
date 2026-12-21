@@ -1,33 +1,52 @@
 // @ts-nocheck
 import { Module } from '../module';
 import { isError } from '../errors';
-export const decompress = (buf, dstCapacity) => {
+let dctx = 0;
+function decompressInto(buf, dstCapacity) {
 	const malloc = Module['_malloc'];
 	const free = Module['_free'];
 	const src = malloc(buf.byteLength);
 	Module.HEAP8.set(buf, src);
 	const dst = malloc(dstCapacity);
 	try {
-		/*
-          size_t ZSTD_decompress(void* dst, size_t dstCapacity, const void* src, size_t compressedSize);
-          `src` must be the exact concatenation of one or more complete zstd
-          frames — trailing garbage fails. Content larger than `dstCapacity`
-          fails with dstSize_tooSmall, which doubles as the zstd-bomb guard.
-          @return : the number of bytes decompressed into `dst`,
-                    or an error code if it fails (which can be tested using ZSTD_isError()).
-        */
-		const _decompress = Module['_ZSTD_decompress'];
-		const sizeOrError = _decompress(dst, dstCapacity, src, buf.byteLength);
+		if (!dctx && Module['_ZSTD_createDCtx'] && Module['_ZSTD_decompress_usingDict']) {
+			dctx = Module['_ZSTD_createDCtx']();
+		}
+		const sizeOrError = dctx
+			? Module['_ZSTD_decompress_usingDict'](dctx, dst, dstCapacity, src, buf.byteLength, 0, 0)
+			: Module['_ZSTD_decompress'](dst, dstCapacity, src, buf.byteLength);
 		if (isError(sizeOrError)) {
 			throw new Error(`Failed to decompress with code ${sizeOrError}`);
 		}
-		const data = new Uint8Array(Module.HEAPU8.buffer, dst, sizeOrError).slice();
-		free(dst, dstCapacity);
-		free(src, buf.byteLength);
-		return data;
+		return {
+			view: new Uint8Array(Module.HEAPU8.buffer, dst, sizeOrError),
+			release: () => {
+				free(dst, dstCapacity);
+				free(src, buf.byteLength);
+			}
+		};
 	} catch (e) {
 		free(dst, dstCapacity);
 		free(src, buf.byteLength);
 		throw e;
+	}
+}
+export const decompress = (buf, dstCapacity) => {
+	const { view, release } = decompressInto(buf, dstCapacity);
+	try {
+		return view.slice();
+	} finally {
+		release();
+	}
+};
+/** Decompress into the WASM heap and pass a zero-copy view to `fn`. Callers
+ * must hold the single-slot WASM lock and must not allocate on the WASM heap
+ * while `fn` runs (a memory.grow would detach the view's backing buffer). */
+export const decompressWith = async (buf, dstCapacity, fn) => {
+	const { view, release } = decompressInto(buf, dstCapacity);
+	try {
+		return await fn(view);
+	} finally {
+		release();
 	}
 };

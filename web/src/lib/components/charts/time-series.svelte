@@ -219,8 +219,10 @@
 					x={padL - 8}
 					y={tick.y + 3.5}
 					text-anchor="end"
-					class="fill-muted-foreground text-[10.5px] tabular-nums">{format(tick.v)}</text
+					class="fill-muted-foreground text-[10.5px] tabular-nums"
 				>
+					{format(tick.v)}
+				</text>
 			{/each}
 
 			{#if kind === 'stacked'}
@@ -252,9 +254,9 @@
 			{/if}
 
 			{#each xTicks as x (x.x)}
-				<text x={x.x} y={H - 8} text-anchor="middle" class="fill-muted-foreground text-[10.5px]"
-					>{x.label}</text
-				>
+				<text x={x.x} y={H - 8} text-anchor="middle" class="fill-muted-foreground text-[10.5px]">
+					{x.label}
+				</text>
 			{/each}
 
 			{#if hovered !== null}
@@ -310,9 +312,9 @@
 					<span class="inline-flex items-center gap-1.5">
 						<span class="size-2 rounded-full" style="background: {s.color}"></span>{s.label}
 					</span>
-					<span class="font-medium tabular-nums"
-						>{s.values[hovered] === null ? '—' : format(s.values[hovered]!)}</span
-					>
+					<span class="font-medium tabular-nums">
+						{s.values[hovered] === null ? '—' : format(s.values[hovered]!)}
+					</span>
 				</div>
 			{/each}
 		</div>
@@ -338,9 +340,9 @@
 						<tr class="border-t border-border/60">
 							<td class="px-2 py-1 text-muted-foreground">{fullLabel(iso)}</td>
 							{#each series as s (s.key)}
-								<td class="px-2 py-1 text-right"
-									>{s.values[i] === null ? '—' : format(s.values[i]!)}</td
-								>
+								<td class="px-2 py-1 text-right">
+									{s.values[i] === null ? '—' : format(s.values[i]!)}
+								</td>
 							{/each}
 						</tr>
 					{/each}

@@ -135,8 +135,11 @@ An explicit D1 overload pauses speculative and overload-driven primary attempts
 for two seconds after the last observed rejection in an isolate. Connection
 failures can still fail over promptly. A settled overload failure waits only
 within its five-second read retry window; occupied primary capacity still
-returns the replica's failure. The existing one-active-hedge and
-one-start-per-second limits remain.
+returns the replica's failure. One primary hedge may be active per isolate.
+Starts remain one second apart unless a primary wins within 100 ms, without
+retries or observed overload. That fast success admits the next start after
+250 ms; slow, failed, losing and overload-driven primary attempts retain the
+one-second spacing. The 500 ms initial replica allowance is unchanged.
 `nimbus.d1_hedge_wait` records `reason=overload`; compare overload warnings,
 primary hedge wins, gateway tails and failed requests together. Reducing primary
 load can increase latency for a read whose replica remains slow during cooldown.
@@ -145,6 +148,29 @@ other replica failures. An unconstrained read may itself have used the primary,
 so an overload result does not establish which database instance was unhealthy.
 Upload/write overloads also pause read hedges in the same isolate; this shared
 pressure signal is deliberate.
+Account-level messages saying the account is generating too much load on D1
+are pressure too, and share the same cooldown and retry classification.
+`nimbus.d1_hedge` now records `admissionMs`, `hedgeAfterMs` and `primaryMs`,
+separating time waiting for admission from the successful database call.
+
+Slow cache-row lookups also emit `nimbus.cache_lookup` after 500 ms, with the
+cache name, elapsed time, result (`found`, `missing`, `error`) and whether this
+caller ran the loader (`loaded`) or waited for a shared result. Correlate these
+with D1 spans and hedge events: a Nov 18 lookup spent 7.1 seconds in D1 despite
+0.39 ms of SQL, and both attempts were served by the primary. The 30-second
+visibility memo and its invalidation rules remain unchanged; these diagnostics
+do not justify serving expired authorization data or issuing a third read.
+
+A controlled timer fixture compared six concurrent 2.5-second replica reads
+with 31 ms primary reads. The old policy's median and last completion were
+2,500/2,500 ms; the adaptive policy's were 1,156/1,781 ms. Both kept one active
+primary. The candidate issued six primary queries instead of two (12 total
+queries instead of eight): the latency improvement trades extra read load for
+faster recovery. These are simulated results, not a production speedup.
+A native Worker test exercises six independent HTTP contexts and drains the
+losing reads. After deployment, compare actual gateway header percentiles,
+hedge admission time, primary wins, D1 overloads and failures together. The
+250/100 ms values are bounded starting policies, not measured production optima.
 
 Queue-overload retries back off by 250/500/1000 ms plus up to an equal amount
 of jitter. Other transient failures retain 40/80/160 ms plus jitter. Replica
@@ -162,8 +188,20 @@ must not add a retry burst when reads are already under pressure.
 Retention loopbacks have a separate one-second header deadline and never
 recover a failed loopback with another origin read. A failed touch backs off
 all touch keys in that isolate for five seconds; explicit D1 overload also
-defers touch work in both the gateway and origin. Required reads keep their
-ten-second transport deadline and recovery policy. The internal touch request
+defers touch work in both the gateway and origin. Pure metadata loopbacks
+(`/_meta`, `/_upstream_config`, `/_manifest`) have a three-second header
+deadline; combined anonymous narinfo envelopes have eight seconds, allowing
+a five-second upstream probe plus metadata work. Other required reads retain
+ten seconds. Each timeout still makes at most one independent origin recovery
+with normal admission, and only that request's recovery path bypasses caching.
+Known isolate-local D1 overload retains the ten-second bound. If pressure
+appears during a shorter wait, the call waits on its original I/O until that
+same ten-second bound rather than starting another read during the burst.
+These are tunable starting bounds: Nov 18's matched metadata p99 was about
+1.3 seconds, while one stalled combined loopback consumed ten seconds before
+useful recovery began. Compare `nimbus.store_transport.timeoutMs`, recovery
+counts, D1 pressure and foreground header tails after changing them. Body
+guards and range recovery are unchanged. The internal touch request
 stamps a deadline that is checked before the probe and again before UPDATE,
 together with cancellation and overload: a delayed/abandoned probe must not
 start a late primary write, even if the RPC ignores abort. Already-issued D1
@@ -234,3 +272,62 @@ run order with equivalent fresh state for multiple trials. Record total push
 wall time as well as per-completion headers, compressed bytes/chunks, D1 retry
 and hedge outcomes, R2 time, admission waits and `upload.prefetchedChunks`.
 The default stays at five jobs until those measurements show a useful tradeoff.
+
+## Correlating cold reads and interrupted downloads
+
+A `store loopback headers` span records `nimbus.store_request_id` and the
+returned status. Requests that take at least 500 ms emit `nimbus.store_headers`
+with that `requestId`, header time, edge cache status and age. The matching
+`nimbus.store` entry log carries the same ID when CachedStore executes. This
+connects gateway wait time to origin entry even when an inner trace was not
+retained; an edge hit has no store invocation. IDs travel in an internal header
+and do not change the cache URL or cache policy. Transport failures retain
+`nimbus.store_transport` diagnostics and one uncached recovery attempt for
+pipeline-generated 502/520 responses; origin admission refusals remain intact.
+
+Download body errors include range headers, observed request-abort state and
+its reason alongside byte/read progress. Explicit downstream cancellations emit
+`nimbus.body.cancel`. Store chunk-pump events carry request-abort context and the
+actual chunk source. Workers Caching strips Range before calling CachedStore,
+so the gateway body event is the useful range record. A network disconnect
+without an observed abort remains unexplained; do not infer that storage or
+the client caused it, or restart an already-delivered compressed byte stream.
+
+Traceway's non-stream impact score includes successful requests that exceed
+its Apdex latency bound. Its volume-based explanation must describe these as
+slow or failing requests, rather than HTTP errors. Use request-list HTTP status
+statistics and gateway header timings to distinguish latency from availability.
+
+## Large-NAR resumes and refusal diagnostics
+
+The gateway handles single byte ranges for known-length NARs larger than the
+assembled cacheable-object limit. It authorizes the cache/holder first, reads
+only the intersecting compressed R2 chunks, and returns a no-store 206 with the
+exact Content-Range and Content-Length. CachedStore keeps its full-200 contract;
+cacheable responses continue through Workers Caching. Unsupported/multipart,
+If-Range and unknown-length requests retain the full-response path. See
+[Cloudflare's range behavior](https://developers.cloudflare.com/cache/reference/range-requests/)
+and the [R2 Workers API](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/).
+
+Ranged streams reuse the existing batched body watchdog. `nimbus.range` records
+completion/error, requested start/end, total size, completed compressed bytes
+and request-abort state. These observations diagnose resumptions; they do not
+explain the original November 16 disconnect.
+
+`nimbus.upstream_refusal` distinguishes probe-budget refusal, unexpected upstream
+status, invalid narinfo, signature rejection, network/timeout, circuit cooldown,
+signing and lookup errors. Upstream IDs and status codes are fields; URLs,
+credentials and personal identifiers are omitted. Refusal and cache policy are
+unchanged.
+
+## Completion-prefetch experiment
+
+A candidate that admitted the leading chunk before starting speculative work
+was compared with the existing completion pipeline in four alternating Node
+runs. The fixture used 24 x 64 KiB identity-compressed chunks, immediate R2
+headers and an 8 ms body delay; it exercised chunk verification and publication.
+Median completion times were 217.7 ms existing and 228.6 ms candidate
+(5.0% slower). This small simulated fixture cannot predict the 776 MB production
+case, but it did not justify added coordination. The existing upload pipeline,
+memory budget and verification requirements are retained. Further upload
+optimization needs a native/staging comparison with representative payloads.

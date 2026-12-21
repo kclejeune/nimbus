@@ -39,11 +39,11 @@
 	},
 	"observability": {
 		"enabled": true,
-		"head_sampling_rate": 1,
+		"head_sampling_rate": 0.25,
 		"logs": {
 			"enabled": true,
 			"destinations": ["traceway-logs"],
-			"head_sampling_rate": 1,
+			"head_sampling_rate": 0.25,
 			"persist": true,
 			"invocation_logs": false
 		},

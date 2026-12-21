@@ -42,9 +42,9 @@
 				<span>Compression <span class="font-mono text-foreground">{c.compression}</span></span>
 				<span>
 					Retention
-					<span class="text-foreground"
-						>{c.retentionDays ? `${c.retentionDays} days` : 'forever'}</span
-					>
+					<span class="text-foreground">
+						{c.retentionDays ? `${c.retentionDays} days` : 'forever'}
+					</span>
 				</span>
 				{#if c.retentionMaxBytes}
 					<span>

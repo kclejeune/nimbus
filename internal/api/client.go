@@ -14,14 +14,37 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/kclejeune/nimbus/internal/fanout"
 )
 
 type Client struct {
-	endpoint string
-	token    string
-	hc       *http.Client
-	uploads  uploadGate
+	endpoint     string
+	token        string
+	hc           *http.Client
+	uploads      uploadGate
+	zstdUploadMu sync.RWMutex
+	zstdUpload   map[string]bool
+}
+
+// SupportsZstdUpload reports whether the server advertised client-side zstd
+// support on PUT /_api/v1/upload-path for cache during GetMissingPaths.
+func (c *Client) SupportsZstdUpload(cache string) bool {
+	c.zstdUploadMu.RLock()
+	ok := c.zstdUpload[cache]
+	c.zstdUploadMu.RUnlock()
+	return ok
+}
+
+func (c *Client) setZstdUpload(cache string, supported bool) {
+	c.zstdUploadMu.Lock()
+	if c.zstdUpload == nil {
+		c.zstdUpload = make(map[string]bool)
+	}
+	c.zstdUpload[cache] = supported
+	c.zstdUploadMu.Unlock()
 }
 
 func New(endpoint, token string) *Client {
@@ -30,6 +53,8 @@ func New(endpoint, token string) *Client {
 	// worker past the second pays a fresh TLS handshake per request.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 16
+	transport.WriteBufferSize = 128 * 1024
+	transport.ReadBufferSize = 128 * 1024
 	return &Client{
 		endpoint: strings.TrimRight(endpoint, "/"),
 		token:    token,
@@ -116,7 +141,7 @@ func (c *Client) do(req *http.Request) (*http.Response, int, error) {
 				return nil, attempt, err
 			}
 		}
-		if attempt > 1 && req.GetBody != nil {
+		if req.GetBody != nil && (attempt > 1 || hasLazyBody(req)) {
 			body, err := req.GetBody()
 			if err != nil {
 				if upload {
@@ -189,6 +214,19 @@ type replayKey struct{}
 // construction (content-addressed uploads, read-only batch queries).
 func withReplay(ctx context.Context) context.Context {
 	return context.WithValue(ctx, replayKey{}, true)
+}
+
+type lazyBodyKey struct{}
+
+// withLazyBody defers opening req.GetBody on attempt 1 until uploadGate admits
+// the request, preventing queued uploads from starting NAR dumps early.
+func withLazyBody(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lazyBodyKey{}, true)
+}
+
+func hasLazyBody(req *http.Request) bool {
+	v, _ := req.Context().Value(lazyBodyKey{}).(bool)
+	return v
 }
 
 // canReplay reports whether a request may be sent more than once: idempotent
@@ -288,26 +326,39 @@ func decodeOrError(res *http.Response, out any, attempts int) error {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body, out any) error {
+	_, err := c.doJSONHeader(ctx, method, path, body, out)
+	return err
+}
+
+// doJSONHeader is doJSON for callers that also need the response headers.
+func (c *Client) doJSONHeader(
+	ctx context.Context,
+	method, path string,
+	body, out any,
+) (http.Header, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		reader = bytes.NewReader(data)
 	}
 	req, err := c.newRequest(ctx, method, path, reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	res, attempts, err := c.do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return decodeOrError(res, out, attempts)
+	if err := decodeOrError(res, out, attempts); err != nil {
+		return nil, err
+	}
+	return res.Header, nil
 }
 
 // CacheInfo is the public cache discovery document (attic-cache-info).
@@ -381,23 +432,29 @@ func (c *Client) queryMissingPaths(
 	hashes []string,
 	ignoreUpstreamFilter bool,
 ) (missing, deferred []string, err error) {
-	var out struct {
-		MissingPaths  []string `json:"missing_paths"`
-		DeferredPaths []string `json:"deferred_paths"`
-	}
 	body := map[string]any{"cache": cache, "store_path_hashes": hashes}
 	if ignoreUpstreamFilter {
 		body["ignore_upstream_cache_filter"] = true
 	}
-	if err := c.doJSON(
+	var out struct {
+		MissingPaths  []string `json:"missing_paths"`
+		DeferredPaths []string `json:"deferred_paths"`
+	}
+	header, err := c.doJSONHeader(
 		withReplay(ctx),
 		http.MethodPost,
 		"/_api/v1/get-missing-paths",
 		body,
 		&out,
-	); err != nil {
+	)
+	if err != nil {
 		return nil, nil, err
 	}
+	zstdSupported := strings.EqualFold(
+		strings.TrimSpace(header.Get("X-Nimbus-Upload-Compression")),
+		"zstd",
+	)
+	c.setZstdUpload(cache, zstdSupported)
 	return out.MissingPaths, out.DeferredPaths, nil
 }
 
@@ -430,22 +487,33 @@ func (c *Client) UploadPath(
 	nar func() (io.ReadCloser, error),
 	size int64,
 ) (*UploadResult, error) {
+	return c.UploadPathWithCompression(ctx, info, nar, size, "")
+}
+
+// UploadPathWithCompression uploads a NAR on PUT /_api/v1/upload-path. When
+// compression is non-empty (e.g. "zstd"), it sets X-Nimbus-Nar-Compression and
+// size is the compressed wire body length.
+func (c *Client) UploadPathWithCompression(
+	ctx context.Context,
+	info *NarInfo,
+	nar func() (io.ReadCloser, error),
+	size int64,
+	compression string,
+) (*UploadResult, error) {
 	header, err := json.Marshal(info)
 	if err != nil {
 		return nil, err
 	}
-	body, err := nar()
+	req, err := c.newRequest(withLazyBody(ctx), http.MethodPut, "/_api/v1/upload-path", nil)
 	if err != nil {
-		return nil, err
-	}
-	req, err := c.newRequest(ctx, http.MethodPut, "/_api/v1/upload-path", body)
-	if err != nil {
-		_ = body.Close()
 		return nil, err
 	}
 	req.GetBody = nar
 	req.Header.Set("X-Attic-Nar-Info", string(header))
 	req.Header.Set("Content-Type", "application/octet-stream")
+	if compression != "" {
+		req.Header.Set("X-Nimbus-Nar-Compression", compression)
+	}
 	req.ContentLength = size
 
 	res, attempts, err := c.do(req)
@@ -884,8 +952,9 @@ type UncoveredReference struct {
 }
 
 type IntegrityPage struct {
-	References []UncoveredReference `json:"references"`
-	NextCursor string               `json:"next_cursor"`
+	ScannedHashes int                  `json:"scanned_hashes"`
+	References    []UncoveredReference `json:"references"`
+	NextCursor    string               `json:"next_cursor"`
 }
 
 // ReferenceStatus keeps uncertain upstream checks separate from proven misses.
@@ -894,25 +963,42 @@ type ReferenceStatus struct {
 	Unverified []string `json:"unverified"`
 }
 
+const (
+	checkReferencesBatch       = 100
+	checkReferencesConcurrency = 4
+)
+
 func (c *Client) CheckReferences(
 	ctx context.Context,
 	cache string,
 	hashes []string,
 ) (*ReferenceStatus, error) {
 	result := &ReferenceStatus{}
+	endpoint := "/_api/v1/cache-integrity/" + url.PathEscape(cache) + "/check"
 	for round := 0; len(hashes) > 0; round++ {
+		pages, err := fanout.Batches(
+			ctx,
+			len(hashes),
+			checkReferencesBatch,
+			checkReferencesConcurrency,
+			func(ctx context.Context, start, end int) (ReferenceStatus, error) {
+				var page ReferenceStatus
+				err := c.doJSON(
+					withReplay(ctx),
+					http.MethodPost,
+					endpoint,
+					map[string]any{"hashes": hashes[start:end]},
+					&page,
+				)
+				return page, err
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+
 		var deferred []string
-		for start := 0; start < len(hashes); start += 100 {
-			var page ReferenceStatus
-			if err := c.doJSON(
-				withReplay(ctx),
-				http.MethodPost,
-				"/_api/v1/cache-integrity/"+url.PathEscape(cache)+"/check",
-				map[string]any{"hashes": hashes[start:min(start+100, len(hashes))]},
-				&page,
-			); err != nil {
-				return nil, err
-			}
+		for _, page := range pages {
 			result.Missing = append(result.Missing, page.Missing...)
 			deferred = append(deferred, page.Unverified...)
 		}

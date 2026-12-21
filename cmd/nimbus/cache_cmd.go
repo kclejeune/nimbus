@@ -380,7 +380,9 @@ their last dependent is removed.`,
 				return err
 			}
 			// Every path gets its attempt even after a failure, so one bad
-			// argument doesn't strand the rest of a batch removal.
+			// argument doesn't strand the rest of a batch removal. Execute in
+			// argument order so `rm CACHE DEP REFERRER` keeps deterministic
+			// closure-reaping semantics.
 			failed := 0
 			for _, arg := range args[1:] {
 				hash, err := pathHashArg(arg)

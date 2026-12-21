@@ -1,9 +1,14 @@
 import { error } from '@sveltejs/kit';
-import { PARAM_BATCH, readSession, STORE_PATH_HASH_RE } from '$lib/server/cache/db';
-import { readGlobalMaxBytes, rootsProtecting, syncObjectRefs } from '$lib/server/cache/gc';
+import { readSession, STORE_PATH_HASH_RE } from '$lib/server/cache/db';
+import {
+	hasUnsyncedObjectRefs,
+	inspectPathAncestors,
+	readGlobalMaxBytes,
+	syncObjectRefs
+} from '$lib/server/cache/gc';
 import { canBrowseCache, canOnCache } from '$lib/server/auth/permissions';
 import { explainRetention, retentionCutoff } from '$lib/server/cache/retention-explain';
-import { requireCacheBrowse } from '$lib/server/cache/cache-page';
+import { IN_IDS, requireCacheBrowse } from '$lib/server/cache/cache-page';
 import { splitStorePath } from '$lib/format';
 import type { PageServerLoad } from './$types';
 
@@ -85,17 +90,19 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 	// lookup, so it costs nothing extra.
 	const { cache, access } = await requireCacheBrowse(locals, db, params.name);
 
-	// References/referrers read object_ref, which is derived from object.refs
-	// by a watermark-incremental sync that otherwise only runs on the nightly
-	// GC — a path pushed since the last run would render empty. Sync inline
-	// (same pattern as detachClosure); when caught up this is one row read.
-	// The two object_ref queries below then read the primary, not the replica
-	// session, so they see what the sync just wrote.
-	await syncObjectRefs(db);
+	// Check ref-sync watermark on the replica first: when caught up (the common
+	// case), skip primary sync completely and keep object_ref queries on the
+	// replica. When behind, sync on the primary and read primary so the page
+	// never reports incomplete references or misleading GC status.
+	const needsSync = await hasUnsyncedObjectRefs(read);
+	if (needsSync) {
+		await syncObjectRefs(db);
+	}
+	const refDb = needsSync ? db : read;
 
 	// Everything below keys off (cache_id, store_path_hash); nar_id / object_id
 	// are resolved by scalar subqueries so all reads run in parallel.
-	const [object, chunks, pins, refs, referrers] = await Promise.all([
+	const [object, chunks, pins, refs, referrers, globalMaxBytes] = await Promise.all([
 		read
 			.prepare(
 				`SELECT o.id, o.nar_id, o.store_path, o.refs, o.sigs, o.ca, o.deriver, o.system,
@@ -139,7 +146,7 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 		// in this cache (via child_id when linked, else by hash), each carrying
 		// its added date and NAR size through the object → nar join. Unresolved
 		// hashes keep NULL columns and render as bare hashes.
-		db
+		refDb
 			.prepare(
 				`SELECT r.ref_hash,
 				        COALESCE(oc.store_path, oh.store_path) AS store_path,
@@ -148,7 +155,7 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 				 FROM object_ref r
 				 LEFT JOIN object oc ON oc.id = r.child_id AND oc.cache_id = ?1
 				 LEFT JOIN nar nc ON nc.id = oc.nar_id
-				 LEFT JOIN object oh ON oh.cache_id = ?1 AND oh.store_path_hash = r.ref_hash
+				 LEFT JOIN object oh ON r.child_id IS NULL AND oh.cache_id = ?1 AND oh.store_path_hash = r.ref_hash
 				 LEFT JOIN nar nh ON nh.id = oh.nar_id
 				 WHERE r.object_id = (SELECT id FROM object
 				                      WHERE cache_id = ?1 AND store_path_hash = ?2)
@@ -157,27 +164,34 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 			.bind(cache.id, params.hash)
 			.all<RefRow>(),
 		// Reverse dependencies: objects in this cache that reference this hash.
-		// total rides on the rows as a window aggregate (computed before LIMIT),
-		// so the "and N more" count costs no second scan of the join.
-		db
+		// Defer JOIN nar until after LIMIT so high-fan-in paths (e.g. glibc)
+		// don't pay nar PK lookups for truncated referrers.
+		refDb
 			.prepare(
-				`SELECT o.store_path_hash, o.store_path, o.created_at, n.nar_size,
-				        COUNT(*) OVER () AS total
-				 FROM object_ref r
-				 JOIN object o ON o.id = r.object_id
-				 JOIN nar n ON n.id = o.nar_id
-				 WHERE r.ref_hash = ?2 AND o.cache_id = ?1
-				 ORDER BY o.store_path ASC
-				 LIMIT ${REFERRERS_LIMIT}`
+				`WITH matched AS (
+				   SELECT o.nar_id, o.store_path_hash, o.store_path, o.created_at,
+				          COUNT(*) OVER () AS total
+				   FROM object_ref r
+				   JOIN object o ON o.id = r.object_id
+				   WHERE r.ref_hash = ?2 AND o.cache_id = ?1
+				   ORDER BY o.store_path ASC
+				   LIMIT ${REFERRERS_LIMIT}
+				 )
+				 SELECT m.store_path_hash, m.store_path, m.created_at, n.nar_size, m.total
+				 FROM matched m
+				 JOIN nar n ON n.id = m.nar_id
+				 ORDER BY m.store_path ASC`
 			)
 			.bind(cache.id, params.hash)
-			.all<ReferrerRow & { total: number }>()
+			.all<ReferrerRow & { total: number }>(),
+		readGlobalMaxBytes(read)
 	]);
 
 	if (!object) throw error(404, 'Store path not found in this cache');
 
-	// --- Retention: why GC keeps this path, mirroring gc.ts's rules. These
-	// walk object_ref, so they read the primary like refs/referrers above.
+	// --- Retention: why GC keeps this path, mirroring gc.ts's rules. Walk
+	// object_ref ancestors ONCE for both protecting pins and live/fresh
+	// dependents instead of running two separate recursive CTEs.
 	const quickPin = pins.results.some((p) => p.pin_id === null);
 	const namedPins = [
 		...new Set(pins.results.filter((p) => p.pin_id !== null).map((p) => p.pin_name ?? ''))
@@ -185,22 +199,6 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 	const pinnedHere = quickPin || namedPins.length > 0;
 	const referrerCount = referrers.results[0]?.total ?? 0;
 
-	// Pinned paths whose closure contains this one. Skipped when the path is
-	// pinned itself, which already settles it.
-	const [protecting, globalMaxBytes] = await Promise.all([
-		pinnedHere ? [] : rootsProtecting(db, cache.id, object.id),
-		readGlobalMaxBytes(read)
-	]);
-	// One label per pin (a pin's revisions collapse to its name); quick pins
-	// are labeled by the pinned path's name.
-	const protectedBy = [
-		...new Set(protecting.map((r) => r.pin_name ?? splitStorePath(r.store_path).name))
-	].map((label) => ({ label }));
-	const isProtected = pinnedHere || protectedBy.length > 0;
-
-	// Does some other live path that depends on this one (transitively) keep
-	// it? Only asked when the answer matters and cheaper facts don't settle
-	// it: a walk up object_ref.child_id (indexed), bounded by the cache.
 	const now = Date.now();
 	const cutoffIso =
 		cache.retention_period != null
@@ -208,30 +206,28 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 			: null;
 	const selfFresh =
 		cutoffIso === null || (object.last_accessed_at ?? object.created_at) >= cutoffIso;
-	const needAncestors =
-		!isProtected && referrerCount > 0 && (object.detached_at !== null || !selfFresh);
-	const ancestorHit = needAncestors
-		? await db
-				.prepare(
-					`WITH RECURSIVE anc(id) AS (
-					   SELECT ?1
-					   UNION
-					   SELECT r.object_id FROM anc a JOIN object_ref r ON r.child_id = a.id
-					 )
-					 SELECT EXISTS (
-					   SELECT 1 FROM object o
-					    WHERE o.id IN (SELECT id FROM anc) AND o.id <> ?1
-					      AND o.detached_at IS NULL
-					      AND (?2 IS NULL OR COALESCE(o.last_accessed_at, o.created_at) >= ?2)
-					 ) AS hit`
-				)
-				// Detached: any live dependent keeps it. Otherwise: a fresh one.
-				.bind(object.id, object.detached_at !== null ? null : cutoffIso)
-				.first<{ hit: number }>()
-				.then((r) => Boolean(r?.hit))
-		: referrerCount === 0
-			? false
-			: null;
+	const checkPins = !pinnedHere && referrerCount > 0;
+	const checkAncestor =
+		!pinnedHere && referrerCount > 0 && (object.detached_at !== null || !selfFresh);
+
+	const { roots: protecting, hasQualifyingAncestor } = await inspectPathAncestors(
+		refDb,
+		cache.id,
+		object.id,
+		{
+			checkPins,
+			checkAncestor,
+			ancestorCutoffIso: object.detached_at !== null ? null : cutoffIso
+		}
+	);
+	// One label per pin (a pin's revisions collapse to its name); quick pins
+	// are labeled by the pinned path's name.
+	const protectedBy = [
+		...new Set(protecting.map((r) => r.pin_name ?? splitStorePath(r.store_path).name))
+	].map((label) => ({ label }));
+	const isProtected = pinnedHere || protectedBy.length > 0;
+	const ancestorHit =
+		!isProtected && checkAncestor ? hasQualifyingAncestor : referrerCount === 0 ? false : null;
 
 	const retention = explainRetention({
 		now,
@@ -258,9 +254,8 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 		| { kind: 'upstream'; host: string };
 	const elsewhere = new Map<string, Elsewhere>();
 	const unresolved = refs.results.filter((r) => !r.store_path).map((r) => r.ref_hash);
-	for (let i = 0; i < unresolved.length; i += PARAM_BATCH) {
-		const batch = unresolved.slice(i, i + PARAM_BATCH);
-		const marks = batch.map(() => '?').join(', ');
+	if (unresolved.length > 0) {
+		const encoded = JSON.stringify(unresolved);
 		const [inCaches, inUpstreams] = await Promise.all([
 			read
 				.prepare(
@@ -269,11 +264,11 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 					 FROM object o
 					 JOIN cache c ON c.id = o.cache_id
 					 JOIN nar n ON n.id = o.nar_id
-					 WHERE o.store_path_hash IN (${marks}) AND o.cache_id != ?
+					 WHERE o.store_path_hash ${IN_IDS} AND o.cache_id != ?2
 					   AND c.deleted_at IS NULL
 					 ORDER BY c.priority ASC, c.name ASC`
 				)
-				.bind(...batch, cache.id)
+				.bind(encoded, cache.id)
 				.all<{
 					hash: string;
 					store_path: string;
@@ -287,10 +282,10 @@ export const load: PageServerLoad = async ({ platform, params, locals }) => {
 					`SELECT uc.store_path_hash AS hash, u.url
 					 FROM upstream_check uc
 					 JOIN upstream u ON u.id = uc.upstream_id
-					 WHERE uc.present = 1 AND uc.store_path_hash IN (${marks})
+					 WHERE uc.present = 1 AND uc.store_path_hash ${IN_IDS}
 					 ORDER BY u.position ASC`
 				)
-				.bind(...batch)
+				.bind(encoded)
 				.all<{ hash: string; url: string }>()
 		]);
 		for (const row of inCaches.results) {

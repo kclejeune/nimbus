@@ -279,9 +279,9 @@
 									{/if}
 								</div>
 							</td>
-							<td class="font-mono text-[0.8125rem] whitespace-nowrap text-muted-foreground"
-								>{fmtDate(p.createdAt)}</td
-							>
+							<td class="font-mono text-[0.8125rem] whitespace-nowrap text-muted-foreground">
+								{fmtDate(p.createdAt)}
+							</td>
 							<td class="num">{formatBytes(p.narSize)}</td>
 							<td class="!px-2 !py-1">
 								<div
@@ -391,8 +391,10 @@
 							variant="ghost"
 							size="sm"
 							formaction="?/pinMany"
-							disabled={bulkBusy || overCap}><Pin /> Pin</Button
+							disabled={bulkBusy || overCap}
 						>
+							<Pin /> Pin
+						</Button>
 					{/if}
 					{#if selectedPinned > 0}
 						<Button
@@ -400,8 +402,10 @@
 							variant="ghost"
 							size="sm"
 							formaction="?/unpinMany"
-							disabled={bulkBusy || overCap}><PinOff /> Unpin</Button
+							disabled={bulkBusy || overCap}
 						>
+							<PinOff /> Unpin
+						</Button>
 					{/if}
 				{/if}
 				{#if data.canDelete}
@@ -412,16 +416,19 @@
 						formaction="?/pruneMany"
 						disabled={bulkBusy || overCap}
 						class="text-destructive hover:bg-destructive/10 hover:text-destructive"
-						><Scissors /> Remove</Button
 					>
+						<Scissors /> Remove
+					</Button>
 				{/if}
 				<Button
 					type="button"
 					variant="ghost"
 					size="icon-sm"
 					aria-label="Clear selection"
-					onclick={() => selected.clear()}><X /></Button
+					onclick={() => selected.clear()}
 				>
+					<X />
+				</Button>
 			</form>
 		</div>
 	{/if}

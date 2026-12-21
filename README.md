@@ -209,8 +209,10 @@ server-reported permissions, effective Nix substituters and signing keys, privat
 cache netrc configuration, and one page of GC-recorded closure warnings. It uses
 GET requests and local inspection only; it suggests fixes rather than applying
 them. It does not run GC, upload paths, purge anything, or refresh upstream
-verdicts. Warnings describe the GC snapshot; use the suggested `repair` command
-to verify current coverage. Local availability checks are bounded to that page.
+verdicts. Empty scan windows are followed until a warning page or the end of the
+graph, within the command's timeout. Warnings describe the GC snapshot; use the
+suggested `repair` command to verify current coverage. Local availability checks
+are bounded to that page.
 The root proxy has a separate signing key, so doctor reports that it cannot
 verify that key through per-cache discovery. Daemon trust policy and netrc
 credential authorization also require separate verification.
@@ -346,8 +348,8 @@ switching the local Worker between the admin UI and the cache API.
 
 Linux lint, race tests, web checks, and snapshot builds share one `checks` job
 and one VM per CI run. It uses the `NIMBUS_RUNNER` Actions repository variable
-when set. The maintainer instance uses `boat-large`
-(8 vCPU, 16 GB RAM) through the [Boat CI GitHub app](https://docs.boat.dev/ci).
+when set. The maintainer instance uses `boat`
+(4 vCPU, 8 GB RAM) through the [Boat CI GitHub app](https://docs.boat.dev/ci).
 Boat creates a fresh VM for each job and deletes it afterward; no persistent
 runner instances or repository secrets are needed for the integration.
 Lint, Go tests, and web checks run in a native GitHub Actions `parallel` group
@@ -365,7 +367,7 @@ repository, enable owner-triggered jobs with
 `boat ci public kclejeune on --users kclejeune`, then select the runner:
 
 ```bash
-gh variable set NIMBUS_RUNNER --repo kclejeune/nimbus --body boat-large
+gh variable set NIMBUS_RUNNER --repo kclejeune/nimbus --body boat
 boat ci --repo kclejeune/nimbus
 ```
 

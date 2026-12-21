@@ -1,3 +1,4 @@
+import { serveLargeNarRange } from '../../src/lib/server/cache/nar-range';
 // Native stream fixture for scripts/test-store-transport.mjs. No real bindings.
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { readViaStore } from '../../src/lib/server/cache/store-transport';
@@ -5,11 +6,17 @@ import { readAll, type ExecutionContext } from '../../src/lib/server/cache/platf
 import { ReadCoalescer } from '../../src/lib/server/cache/read-coalescer';
 import { serveTouch, touchViaStore } from '../../src/lib/server/cache/metadata';
 import { GcPacer, pacedGcDatabase } from '../../src/lib/server/cache/gc-pacing';
+import { hedgedReplicaRead } from '../../src/lib/server/cache/read-hedge';
+import type { D1Database } from '@cloudflare/workers-types';
 
 const coalesced = new ReadCoalescer<number>();
 let fills = 0;
 let touchProbes = 0;
 let touchWrites = 0;
+const hedgeStarts: number[] = [];
+let hedgeActive = 0,
+	maxHedgeActive = 0,
+	hedgeReplicasPending = 0;
 const touchEnv = {
 	CACHE_BASE_URL: 'https://cache.test',
 	ATTIC_DB: {
@@ -90,6 +97,37 @@ prototype.readAtLeast = function (min, view) {
 export default {
 	async fetch(request: Request, env: App.Platform['env'], ctx: ExecutionContext) {
 		const url = new URL(request.url);
+		if (url.pathname === '/large-range') {
+			const chunkSize = 200 * 1024 * 1024;
+			const fakeEnv = {
+				CACHE_BASE_URL: 'https://cache.test',
+				CACHE_BUCKET: {
+					get: async (key: string, options: { range: { offset: number; length: number } }) => ({
+						size: chunkSize,
+						body: new Response(new Uint8Array(options.range.length).fill(Number(key))).body
+					})
+				}
+			} as unknown as App.Platform['env'];
+			const fakeCtx = {
+				waitUntil: (p: Promise<unknown>) => ctx.waitUntil(p),
+				exports: {
+					CachedStore: {
+						fetch: async () =>
+							Response.json({
+								nar: { num_chunks: 3 },
+								chunks: [1, 2, 3].map((id) => ({
+									file_size: chunkSize,
+									remote_file: JSON.stringify({ key: String(id) })
+								}))
+							})
+					}
+				}
+			} as unknown as ExecutionContext;
+			return (
+				(await serveLargeNarRange(request, fakeEnv, fakeCtx, 'fixture')) ??
+				new Response('not a range', { status: 500 })
+			);
+		}
 		if (url.pathname === '/gc-pacing') {
 			const pacer = new GcPacer();
 			const db = pacedGcDatabase(env.ATTIC_DB, pacer);
@@ -132,6 +170,43 @@ export default {
 			} catch {
 				return new Response('deferred', { status: 503 });
 			}
+		}
+		if (url.pathname === '/hedge-stats')
+			return Response.json({
+				starts: hedgeStarts,
+				maxActive: maxHedgeActive,
+				pendingReplicas: hedgeReplicasPending
+			});
+		if (url.pathname === '/hedged-read') {
+			const primary = {} as D1Database,
+				replica = {} as D1Database;
+			const source = {
+				withSession: (constraint: string) => (constraint === 'first-primary' ? primary : replica)
+			} as unknown as D1Database;
+			const value = await hedgedReplicaRead(
+				source,
+				ctx as unknown as ExecutionContext,
+				async (session) => {
+					if (session !== primary) {
+						hedgeReplicasPending++;
+						try {
+							await new Promise((resolve) => setTimeout(resolve, 3000));
+							return 'replica';
+						} finally {
+							hedgeReplicasPending--;
+						}
+					}
+					hedgeStarts.push(Date.now());
+					maxHedgeActive = Math.max(maxHedgeActive, ++hedgeActive);
+					try {
+						await Promise.resolve();
+						return 'primary';
+					} finally {
+						hedgeActive--;
+					}
+				}
+			);
+			return Response.json({ value });
 		}
 		if (url.pathname === '/abandon-fill') {
 			void coalesced.get('abandoned', () => new Promise<number>(() => {}));

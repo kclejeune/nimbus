@@ -46,18 +46,24 @@ export const load: PageServerLoad = async ({ platform, locals, url }) => {
 	let results: (CrossCachePath & { total?: number })[];
 	let total: number;
 	if (q) {
-		// A name search scans the scope anyway, so the total rides on the rows
-		// as a window aggregate (computed before LIMIT) at no extra cost.
+		// Defer cache/nar joins until after LIMIT so non-page matches skip PK
+		// lookups; tiebreak on o.id to match idx_object_cache_created.
 		({ results } = await read
 			.prepare(
-				`SELECT o.store_path, o.store_path_hash, o.created_at, n.nar_size,
-				        c.name AS cache_name, COUNT(*) OVER () AS total
-				 FROM object o
-				 JOIN cache c ON c.id = o.cache_id
-				 JOIN nar n ON n.id = o.nar_id
-				 WHERE o.cache_id ${IN_IDS} AND o.store_path LIKE ?2 ESCAPE '\\'
-				 ORDER BY o.created_at DESC, o.store_path ASC
-				 LIMIT ?3 OFFSET ?4`
+				`WITH matched AS (
+				   SELECT o.id, o.cache_id, o.nar_id, o.store_path, o.store_path_hash, o.created_at,
+				          COUNT(*) OVER () AS total
+				   FROM object o
+				   WHERE o.cache_id ${IN_IDS} AND o.store_path LIKE ?2 ESCAPE '\\'
+				   ORDER BY o.created_at DESC, o.id DESC
+				   LIMIT ?3 OFFSET ?4
+				 )
+				 SELECT m.store_path, m.store_path_hash, m.created_at, n.nar_size,
+				        c.name AS cache_name, m.total
+				 FROM matched m
+				 JOIN cache c ON c.id = m.cache_id
+				 JOIN nar n ON n.id = m.nar_id
+				 ORDER BY m.created_at DESC, m.id DESC`
 			)
 			.bind(JSON.stringify(ids), likeTerm(q), PAGE_SIZE + 1, offset)
 			.all<CrossCachePath & { total: number }>());

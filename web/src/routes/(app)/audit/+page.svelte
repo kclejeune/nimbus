@@ -118,9 +118,9 @@
 	{#if data.total === 0 && data.filtered}
 		<EmptyState icon={SearchX} title="No entries match">
 			{#snippet action()}
-				<Button variant="outline" href={href(1, data.pageSize, noFilters)} data-sveltekit-noscroll
-					>Clear filters</Button
-				>
+				<Button variant="outline" href={href(1, data.pageSize, noFilters)} data-sveltekit-noscroll>
+					Clear filters
+				</Button>
 			{/snippet}
 		</EmptyState>
 	{:else if data.total === 0}
@@ -160,8 +160,9 @@
 									<a
 										href={entry.targetLink.href}
 										class="font-mono text-foreground underline-offset-4 hover:text-primary hover:underline"
-										>{entry.targetLink.label}</a
 									>
+										{entry.targetLink.label}
+									</a>
 								{:else if entry.target}
 									<span class="font-mono text-muted-foreground">{entry.target}</span>
 								{:else}

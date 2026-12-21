@@ -29,6 +29,13 @@ export function uploadCompressionFor(configured: string): CompressionKind {
 	}
 }
 
+/** Whether a cache with this configured compression stores client-compressed
+ * zstd verbatim: the gate for advertising client zstd uploads and for
+ * accepting sub-64 MiB CDC pushes. */
+export function acceptsClientZstd(configured: string): boolean {
+	return uploadCompressionFor(configured) === 'zstd';
+}
+
 /** Compression values accepted for cache configuration. */
 export function validateCompressionConfig(value: string): string | null {
 	const normalized = value === 'gz' ? 'gzip' : value;

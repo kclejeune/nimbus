@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"sync"
 
 	"github.com/spf13/cobra"
 
 	"github.com/kclejeune/nimbus/internal/api"
+	"github.com/kclejeune/nimbus/internal/fanout"
 	"github.com/kclejeune/nimbus/internal/nix"
 )
 
@@ -96,29 +98,43 @@ func (r closureRepair) run(ctx context.Context, dryRun bool) error {
 		fmt.Fprintln(r.out, "No uncovered dependencies in the GC reference graph.")
 		return nil
 	}
+	// Bound nix-store argv size even for a large repair backlog while fanning
+	// out independent local validity checks across a small worker pool.
+	const repairLocalConcurrency = 4
+	type localBatch struct{ valid, invalid []string }
+	var mu sync.Mutex
+	checked := 0
+	p.counted(0, len(paths), "Checking local store: %d/%d dependencies", 0, len(paths))
+	batches, err := fanout.Batches(
+		ctx,
+		len(paths),
+		repairBatchSize,
+		repairLocalConcurrency,
+		func(ctx context.Context, start, end int) (localBatch, error) {
+			valid, invalid, err := r.local(ctx, paths[start:end])
+			if err != nil {
+				return localBatch{}, err
+			}
+			mu.Lock()
+			checked += end - start
+			p.counted(
+				checked,
+				len(paths),
+				"Checked local store: %d/%d dependencies",
+				checked,
+				len(paths),
+			)
+			mu.Unlock()
+			return localBatch{valid, invalid}, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
 	var available, unavailable []string
-	// Bound nix-store argv size even for a large repair backlog.
-	for start := 0; start < len(paths); start += repairBatchSize {
-		p.counted(
-			start,
-			len(paths),
-			"Checking local store: %d/%d dependencies",
-			start,
-			len(paths),
-		)
-		valid, invalid, err := r.local(ctx, paths[start:min(start+repairBatchSize, len(paths))])
-		if err != nil {
-			return err
-		}
-		available = append(available, valid...)
-		unavailable = append(unavailable, invalid...)
-		p.counted(
-			min(start+repairBatchSize, len(paths)),
-			len(paths),
-			"Checked local store: %d/%d dependencies",
-			min(start+repairBatchSize, len(paths)),
-			len(paths),
-		)
+	for _, b := range batches {
+		available = append(available, b.valid...)
+		unavailable = append(unavailable, b.invalid...)
 	}
 	p.close()
 	fmt.Fprintf(
@@ -184,11 +200,40 @@ func scanReferences(
 	cache string,
 	p *maintenanceProgress,
 ) (missingPaths, unverifiedPaths []string, err error) {
+	type pageFetch struct {
+		page *api.IntegrityPage
+		err  error
+	}
+
 	after := ""
-	pages, examined := 0, 0
+	pages, examined, scanned := 0, 0, 0
+	// next, when non-nil, delivers the following page, fetched while the
+	// current one is verified. An early return cancels and drains it.
+	var next <-chan pageFetch
+	cancelNext := func() {}
+	defer func() {
+		cancelNext()
+		if next != nil {
+			<-next
+		}
+	}()
+
 	for {
-		p.update("Reading reference page %d (%d dependencies examined)", pages+1, examined)
-		page, err := client.UncoveredReferences(ctx, cache, after)
+		var page *api.IntegrityPage
+		if next != nil {
+			res := <-next
+			next = nil
+			cancelNext()
+			page, err = res.page, res.err
+		} else {
+			p.update(
+				"Scanning reference page %d (%d reference hashes scanned; %d dependencies examined)",
+				pages+1,
+				scanned,
+				examined,
+			)
+			page, err = client.UncoveredReferences(ctx, cache, after)
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf(
 				"reading closure references (requires a Worker with cache-integrity support): %w",
@@ -205,8 +250,32 @@ func scanReferences(
 			hashes = append(hashes, ref.Hash)
 			byHash[ref.Hash] = ref.StorePath
 		}
+
+		// Validate NextCursor early and pipeline fetching the next page while
+		// CheckReferences verifies upstream coverage for the current page.
+		nextAfter := page.NextCursor
+		if nextAfter != "" {
+			if nextAfter <= after || len(nextAfter) != 32 {
+				return nil, nil, fmt.Errorf("server returned a non-advancing reference cursor")
+			}
+			if len(hashes) > 0 {
+				pctx, cancel := context.WithCancel(ctx)
+				ch := make(chan pageFetch, 1)
+				go func() {
+					pg, ferr := client.UncoveredReferences(pctx, cache, nextAfter)
+					ch <- pageFetch{page: pg, err: ferr}
+				}()
+				next, cancelNext = ch, cancel
+			}
+		}
+
 		p.update("Verifying upstream coverage: page %d, %d dependencies", pages+1, len(hashes))
-		status, err := client.CheckReferences(ctx, cache, hashes)
+		var status *api.ReferenceStatus
+		if len(hashes) > 0 {
+			status, err = client.CheckReferences(ctx, cache, hashes)
+		} else {
+			status = &api.ReferenceStatus{}
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf(
 				"verifying reference coverage (requires a Worker with maintenance support): %w",
@@ -224,14 +293,12 @@ func scanReferences(
 			}
 		}
 		pages++
+		scanned += page.ScannedHashes
 		examined += len(hashes)
-		if page.NextCursor == "" {
+		if nextAfter == "" {
 			break
 		}
-		if page.NextCursor <= after || len(page.NextCursor) != 32 {
-			return nil, nil, fmt.Errorf("server returned a non-advancing reference cursor")
-		}
-		after = page.NextCursor
+		after = nextAfter
 	}
 	return missingPaths, unverifiedPaths, nil
 }

@@ -279,3 +279,71 @@ it.each([false, true])(
 		expect(body.locked).toBe(false);
 	}
 );
+
+it('admits a contiguous FIFO prefix in parallel without starving a large head waiter', async () => {
+	vi.useFakeTimers();
+	try {
+		const budget = new MemoryBudget(64, 4);
+		expect(budget.tryAcquire(64)).toBe(true);
+		const largeHead = budget.acquireBounded(48, 4, 1_000);
+		const smallSecond = budget.acquireBounded(8, 4, 1_000);
+		// Releasing 16 bytes fits smallSecond alone, but largeHead needs 48 -> must not starve.
+		budget.shrink(64, 48);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(budget.snapshot()).toMatchObject({ active: 1, queued: 2 });
+		// Releasing the remaining 48 frees 64 >= 48 + 8 -> both fit and acquire cleanly.
+		budget.release(48);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(await Promise.all([largeHead, smallSecond])).toEqual([true, true]);
+		expect(budget.snapshot()).toMatchObject({ usedBytes: 56, active: 2, queued: 0 });
+		budget.release(48);
+		budget.release(8);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('evicts a silent disconnected head waiter well before a long deadline', () => {
+	vi.useFakeTimers();
+	try {
+		const budget = new MemoryBudget(64, 2);
+		expect(budget.tryAcquire(64)).toBe(true);
+		// Simulate an abandoned waiter whose timer never fires again.
+		(
+			budget as unknown as { queue: { deadline: number; lastSeen: number; weight: number }[] }
+		).queue.push({
+			deadline: Date.now() + 30_000,
+			lastSeen: Date.now(),
+			weight: 32
+		});
+		budget.release(64);
+		// Before stale threshold, dead head blocks tryAcquire.
+		expect(budget.tryAcquire(32)).toBe(false);
+		vi.setSystemTime(Date.now() + 2_000);
+		// Once silent past STALE_WAITER_MS, head is dropped and budget is freed.
+		expect(budget.tryAcquire(32)).toBe(true);
+		budget.release(32);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('does not admit a waiter whose deadline elapsed behind a live head', async () => {
+	vi.useFakeTimers();
+	try {
+		const budget = new MemoryBudget(64, 4);
+		expect(budget.tryAcquire(64)).toBe(true);
+		const liveHead = budget.acquireBounded(32, 4, 1_000);
+		const expiring = budget.acquireBounded(8, 4, 20);
+		await vi.advanceTimersByTimeAsync(15);
+		budget.release(64);
+		// Jump past expiring's deadline before its next poll wakes.
+		vi.setSystemTime(Date.now() + 10);
+		await vi.advanceTimersByTimeAsync(50);
+		expect(await liveHead).toBe(true);
+		expect(await expiring).toBe(false);
+		budget.release(32);
+	} finally {
+		vi.useRealTimers();
+	}
+});

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { memoryBucket, testDatabase } from './test-db';
 vi.mock('./compression', async () => (await import('./test-db')).fakeCompression());
-import { continueScheduledGc, runGc } from './gc';
+import { continueScheduledGc, runGc, queueGc, readGcOperation } from './gc';
 import { clearUpstreamsMemo } from './missing-paths';
 
 const fixtures: ReturnType<typeof testDatabase>[] = [];
@@ -80,6 +80,131 @@ it('persists reference windows and resumes without replaying completed sync', as
 	expect(
 		f.sqlite.prepare("SELECT value FROM server_config WHERE key='ref_sync_watermark'").get()!.value
 	).toBe('120');
+});
+
+it.each([0, 4])(
+	'checkpoints a fast reference write burst in phase %i before any graph deletion, then resumes safely',
+	async (phase) => {
+		vi.useFakeTimers();
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const f = fixture(20);
+		const refs = JSON.stringify(
+			Array.from({ length: 100 }, (_, i) => `${String(i + 100).padStart(32, '0')}-dependency`)
+		);
+		f.sqlite.prepare('UPDATE object SET refs=?').run(refs);
+		const batch = f.db.batch.bind(f.db);
+		vi.spyOn(f.db, 'batch').mockImplementation(async (statements) => {
+			const rows = await batch(statements);
+			// Fast SQL still needs a write limit; retain the actual row counts.
+			for (const row of rows) {
+				row.meta.duration = 0.01;
+				row.meta.timings = { sql_duration_ms: 0.01 };
+				row.meta.rows_written = row.meta.changes;
+			}
+			return rows;
+		});
+		if (phase > 0) {
+			await queueGc(f.env);
+			f.sqlite
+				.prepare("UPDATE server_config SET value=json_set(value,'$.phase',?) WHERE key='gc_job'")
+				.run(phase);
+		}
+		await continueScheduledGc(f.env, undefined, true);
+		expect(f.job().phase).toBe(phase);
+		expect(f.count('object')).toBe(20);
+		const watermark = Number(
+			f.sqlite.prepare("SELECT value FROM server_config WHERE key='ref_sync_watermark'").get()!
+				.value
+		);
+		expect(watermark).toBeGreaterThan(0);
+		expect(watermark).toBeLessThan(20);
+		expect(f.count('object_ref')).toBe(watermark * 100);
+		expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(
+			expect.objectContaining({
+				event: phase === 0 ? 'nimbus.gc.phase' : 'nimbus.gc.deferred',
+				budgets: ['writes']
+			})
+		);
+		for (let i = 0; f.job() && i < 10; i++) {
+			vi.advanceTimersByTime(60_000);
+			await continueScheduledGc(f.env);
+		}
+		expect(f.job()).toBeNull();
+		expect(f.count('object')).toBe(0);
+	}
+);
+
+it.each(['sql', 'writes', 'deadline'] as const)(
+	'logs a %s yield between completed phases',
+	async (budget) => {
+		vi.useFakeTimers();
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const f = fixture();
+		await queueGc(f.env);
+		f.sqlite.exec("UPDATE server_config SET value=json_set(value,'$.phase',9) WHERE key='gc_job'");
+		const prepare = f.db.prepare.bind(f.db);
+		vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+			const stmt = prepare(sql);
+			if (sql.startsWith('DELETE FROM device_auth')) {
+				const run = stmt.run.bind(stmt);
+				stmt.run = async <T>() => {
+					const result = await run<T>();
+					result.meta.duration = budget === 'sql' ? 1_000 : 0;
+					result.meta.rows_written = budget === 'writes' ? 1_000 : 0;
+					if (budget === 'deadline') vi.advanceTimersByTime(21_000);
+					return result;
+				};
+			}
+			return stmt;
+		});
+		await continueScheduledGc(f.env);
+		expect(f.job().phase).toBe(10);
+		expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(
+			expect.objectContaining({
+				event: 'nimbus.gc.phase',
+				phase: 'tokens',
+				complete: true,
+				yielded: true,
+				budgets: [budget]
+			})
+		);
+	}
+);
+
+it('persists upstream-prune progress on write pressure and resumes later phases', async () => {
+	vi.useFakeTimers();
+	vi.spyOn(console, 'log').mockImplementation(() => {});
+	const f = fixture();
+	f.sqlite.exec(
+		"INSERT INTO upstream(id,url,public_key,ttl,created_at) VALUES(1,'https://upstream.test','key',86400,'2026-01-01')"
+	);
+	const insert = f.sqlite.prepare('INSERT INTO upstream_check VALUES(1,?,0,?)');
+	for (let i = 0; i < 600; i++)
+		insert.run(String(i).padStart(32, '0'), new Date(Date.now() - 3 * 86400_000).toISOString());
+	await queueGc(f.env);
+	f.sqlite.exec("UPDATE server_config SET value=json_set(value,'$.phase',10) WHERE key='gc_job'");
+	const prepare = f.db.prepare.bind(f.db);
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.startsWith('DELETE FROM upstream_check')) {
+			const run = stmt.run.bind(stmt);
+			stmt.run = async <T>() => {
+				const result = await run<T>();
+				result.meta.rows_written = result.meta.changes * 3;
+				return result;
+			};
+		}
+		return stmt;
+	});
+	await continueScheduledGc(f.env);
+	expect(f.job()).toMatchObject({ phase: 10, upstreamPrune: { after: { upstream_id: 1 } } });
+	expect(f.count('upstream_check')).toBeGreaterThan(0);
+	expect(f.count('upstream_check')).toBeLessThan(600);
+	vi.advanceTimersByTime(60_000);
+	await continueScheduledGc(f.env);
+	expect(f.job()).toBeNull();
+	expect(f.count('upstream_check')).toBe(0);
+	expect(await readGcOperation(f.db)).toMatchObject({ state: 'complete' });
 });
 
 it('retains committed deletion receipts when a later phase fails and resumes that phase', async () => {
@@ -209,8 +334,12 @@ it('checkpoints a completed cache before yielding and skips its graph on resume'
 	});
 	await continueScheduledGc(f.env);
 	expect(f.job()).toBeNull();
-	// Only the second cache's retention query runs, with no repeat of detached work.
-	expect(queries.filter((q) => q.startsWith('WITH RECURSIVE keep(id)'))).toHaveLength(1);
+	// Cache 1 is not re-visited, and the empty second cache skips the recursive
+	// closure CTE entirely after its candidate pre-check.
+	expect(queries.filter((q) => q.startsWith('WITH RECURSIVE keep(id)'))).toHaveLength(0);
+	expect(
+		queries.filter((q) => q.includes('COALESCE(last_accessed_at, created_at) < ?2'))
+	).toHaveLength(1);
 });
 
 it.each([false, true])(
@@ -355,7 +484,7 @@ it('checkpoints orphan preparation and bounded chunk batches without repeating t
 			stmt.all = async <T>() => {
 				const r = await all<T>();
 				if (preparation) preparations++;
-				r.meta.duration = preparation ? 1100 : 100;
+				r.meta.duration = preparation || (r.meta.changes ?? 0) > 1 ? 1100 : 100;
 				return r;
 			};
 		}
@@ -461,3 +590,417 @@ it.each(['cache', 'global'])(
 		expect(f.count('object')).toBe(0);
 	}
 );
+
+it('checkpoints integrity probes and bounded report pages without repeating completed scans', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-11-08T12:00:00Z'));
+	const f = fixture(600);
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL');
+	// Real Nix reference hashes are 32 characters; use the same missing edge for every parent.
+	f.sqlite
+		.prepare('UPDATE object SET refs=?')
+		.run(JSON.stringify(['z'.repeat(32) + '-dependency']));
+	const prepare = f.db.prepare.bind(f.db);
+	let probes = 0;
+	const pages: number[] = [];
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes('SELECT r.ref_hash AS h') || sql.includes('AS incomplete')) {
+			const all = stmt.all.bind(stmt);
+			stmt.all = async <T>() => {
+				const result = await all<T>();
+				if (sql.includes('AS incomplete')) pages.push(result.results.length);
+				else probes++;
+				if (result.results.length) result.meta.duration = 1_100;
+				return result;
+			};
+		}
+		return stmt;
+	});
+	const analyze = vi.spyOn(f.db, 'exec');
+	await continueScheduledGc(f.env, undefined, true);
+	expect(f.job()).toMatchObject({ phase: 7, integrityWork: { probed: true, after: 256 } });
+	expect(pages).toEqual([256]);
+	for (let i = 0; f.job() && i < 10; i++) {
+		vi.advanceTimersByTime(60_000);
+		await continueScheduledGc(f.env);
+	}
+	expect(f.job()).toBeNull();
+	expect(probes).toBe(0);
+	expect(pages).toEqual([256, 256, 88, 0]);
+	const summary = JSON.parse(
+		String(f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_last_run'").get()!.value)
+	);
+	expect(summary.integrity.incompleteObjects).toBe(600);
+	expect(summary.integrity.examples).toHaveLength(20);
+	expect(summary.integrity.examples[0]).toContain('00000000000000000000000000000001');
+	expect(analyze).toHaveBeenCalledWith('ANALYZE');
+});
+
+it('skips abandoned-cache deletion scans when no cache is eligible', async () => {
+	const f = fixture();
+	const prepare = f.db.prepare.bind(f.db);
+	const queries: string[] = [];
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		queries.push(sql);
+		return prepare(sql);
+	});
+	await runGc(f.env, { integrityReport: false });
+	expect(queries.some((q) => q.startsWith('DELETE FROM object WHERE cache_id IN'))).toBe(false);
+});
+
+it('resumes bounded broken-closure discovery past covered windows on the same cache', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-11-08T12:00:00Z'));
+	const f = fixture(1026);
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL,purge_broken_after_days=7');
+	const missing = 'z'.repeat(32) + '-missing';
+	const refs = Array.from({ length: 1025 }, (_, i) => String(i + 2).padStart(32, '0') + '-fixture');
+	f.sqlite.prepare('UPDATE object SET refs=? WHERE id=1').run(JSON.stringify([...refs, missing]));
+	const prepare = f.db.prepare.bind(f.db);
+	const windows: number[] = [];
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes('SELECT ref_hash FROM object_ref WHERE ref_hash > ?1')) {
+			const all = stmt.all.bind(stmt);
+			stmt.all = async <T>() => {
+				const result = await all<T>();
+				windows.push(result.results.length);
+				result.meta.duration = 1_100;
+				return result;
+			};
+		}
+		return stmt;
+	});
+	await continueScheduledGc(f.env, undefined, true);
+	expect(f.job()).toMatchObject({ phase: 6, brokenCacheId: 1 });
+	const after = f.sqlite
+		.prepare('SELECT after_hash FROM broken_purge_state WHERE cache_id=1')
+		.get()!.after_hash;
+	expect(after).toBe(String(513).padStart(32, '0'));
+	// A second enabled cache must not steal the continuation after last_run_at changed.
+	f.sqlite
+		.prepare(
+			"INSERT INTO cache(id,name,keypair,purge_broken_after_days,created_at) VALUES(2,'second','k',7,?)"
+		)
+		.run(new Date().toISOString());
+	for (let i = 0; f.job() && i < 10; i++) {
+		vi.advanceTimersByTime(60_000);
+		await continueScheduledGc(f.env);
+	}
+	expect(f.job()).toBeNull();
+	expect(windows).toEqual([513, 513, 2]);
+	expect(f.sqlite.prepare('SELECT COUNT(*) AS n FROM broken_purge_state').get()!.n).toBe(1);
+	expect(f.sqlite.prepare('SELECT ref_hash FROM broken_reference').get()!.ref_hash).toBe(
+		'z'.repeat(32)
+	);
+	const summary = JSON.parse(
+		String(f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_last_run'").get()!.value)
+	);
+	expect(summary.stats).toMatchObject({
+		automatic_refs_checked: 1,
+		automatic_purge_errors: 0,
+		automatic_objects_removed: 0
+	});
+});
+
+it('rotates bounded integrity probes across nights without starving later hashes', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-11-17T12:00:00Z'));
+	const f = fixture();
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL');
+	const hashes = Array.from({ length: 600 }, (_, i) => String(i + 10).padStart(32, '0'));
+	f.sqlite.prepare('UPDATE object SET refs=?').run(JSON.stringify(hashes.map((h) => h + '-dep')));
+	f.sqlite
+		.prepare(
+			"INSERT INTO upstream(id,url,public_key,ttl,created_at) VALUES(1,'https://up.test','k',86400,?)"
+		)
+		.run(new Date().toISOString());
+	for (const h of hashes)
+		f.sqlite.prepare('INSERT INTO upstream_check VALUES(1,?,0,?)').run(h, new Date().toISOString());
+	const prepare = f.db.prepare.bind(f.db);
+	let queries = 0;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes('SELECT r.ref_hash AS h')) {
+			expect(sql).toContain('json_each(?1)');
+			const all = stmt.all.bind(stmt);
+			stmt.all = async <T>() => {
+				queries++;
+				const r = await all<T>();
+				r.meta.duration = 1100;
+				return r;
+			};
+		}
+		return stmt;
+	});
+	const totals: number[] = [];
+	for (let night = 0; night < 3; night++) {
+		await continueScheduledGc(f.env, undefined, true);
+		for (let i = 0; f.job() && i < 20; i++) {
+			vi.advanceTimersByTime(60_000);
+			await continueScheduledGc(f.env);
+		}
+		expect(f.job()).toBeNull();
+		const summary = JSON.parse(
+			String(
+				f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_last_run'").get()!.value
+			)
+		);
+		totals.push(summary.stats.integrity_refs_probed);
+	}
+	expect(totals).toEqual([250, 250, 100]);
+	expect(queries).toBe(3);
+	expect(
+		f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_integrity_probe_after'").get()!
+			.value
+	).toBe('');
+});
+
+it('defers a repeatedly resource-limited integrity phase and still reaches ANALYZE', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-11-17T12:00:00Z'));
+	const f = fixture();
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL');
+	f.sqlite.prepare("INSERT INTO server_config VALUES('gc_last_run',?)").run(
+		JSON.stringify({
+			at: '2026-11-16',
+			stats: {},
+			integrity: { incompleteObjects: 9, examples: ['previous-warning'] }
+		})
+	);
+	const prepare = f.db.prepare.bind(f.db);
+	let failures = 0;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes('AS incomplete'))
+			stmt.all = vi.fn(async () => {
+				failures++;
+				throw new Error(
+					'D1 DB is overloaded. Too many resources consumed within a 10 second window'
+				);
+			});
+		return stmt;
+	});
+	const analyze = vi.spyOn(f.db, 'exec');
+	for (let i = 0; i < 3; i++) {
+		const running = continueScheduledGc(f.env, undefined, i === 0);
+		await vi.advanceTimersByTimeAsync(15_000);
+		await running;
+		if (i < 2) expect(f.job().phase).toBe(7);
+		vi.advanceTimersByTime(60_000);
+	}
+	expect(f.job().phase).toBe(8);
+	await continueScheduledGc(f.env);
+	expect(f.job()).toBeNull();
+	expect(failures).toBe(3);
+	expect(analyze).toHaveBeenCalledWith('ANALYZE');
+	const summary = JSON.parse(
+		String(f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_last_run'").get()!.value)
+	);
+	expect(summary.stats.advisory_phases_deferred).toBe(1);
+	expect(summary.integrity).toMatchObject({
+		incompleteObjects: 9,
+		deferred: true,
+		examples: ['previous-warning']
+	});
+});
+
+it('keeps committed purge progress and stops retrying a later resource-limited plan', async () => {
+	// SQLite's one-hour confirmation guard uses its real clock. Start the
+	// fake JS clock at the same time, rather than a date that will expire.
+	vi.useFakeTimers();
+	const f = fixture(4);
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL,purge_broken_after_days=7');
+	for (let id = 1; id <= 4; id++)
+		f.sqlite
+			.prepare('UPDATE object SET refs=? WHERE id=?')
+			.run(JSON.stringify([String(100 + id).padStart(32, '0') + '-missing']), id);
+	await continueScheduledGc(f.env, undefined, true);
+	expect(f.job()).toBeNull();
+	f.sqlite
+		.prepare('UPDATE broken_reference SET first_missing_at=?')
+		.run(new Date(Date.now() - 8 * 86400_000).toISOString());
+	const prepare = f.db.prepare.bind(f.db);
+	let plans = 0;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes('AS blocked')) {
+			const all = stmt.all.bind(stmt);
+			stmt.all = async <T>() => {
+				plans++;
+				if (plans > 1)
+					throw new Error(
+						'D1 DB is overloaded. Too many resources consumed within a 10 second window'
+					);
+				const result = await all<T>();
+				result.meta.duration = 1100;
+				return result;
+			};
+		}
+		return stmt;
+	});
+	const analyze = vi.spyOn(f.db, 'exec');
+	for (let i = 0; i < 4; i++) {
+		const running = continueScheduledGc(f.env, undefined, i === 0);
+		await vi.advanceTimersByTimeAsync(15_000);
+		await running;
+		if (i === 0) {
+			expect(f.job().brokenWork.pending).toMatchObject({
+				plans: 1,
+				stats: { automatic_objects_removed: 1 }
+			});
+			expect(f.count('object')).toBe(3);
+		}
+		if (i > 0)
+			expect(
+				f.sqlite.prepare('SELECT purge_after_hash FROM broken_purge_state WHERE cache_id=1').get()!
+					.purge_after_hash
+			).toBe(String(101 + i).padStart(32, '0'));
+		vi.advanceTimersByTime(60_000);
+	}
+	expect(f.job().phase).toBe(7);
+	await continueScheduledGc(f.env);
+	expect(f.job()).toBeNull();
+	expect(plans).toBe(4);
+	expect(f.count('object')).toBe(3);
+	const summary = JSON.parse(
+		String(f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_last_run'").get()!.value)
+	);
+	expect(summary.stats).toMatchObject({
+		automatic_objects_removed: 1,
+		advisory_phases_deferred: 1,
+		automatic_purge_deferred: 3
+	});
+	expect(analyze).toHaveBeenCalledWith('ANALYZE');
+});
+
+it('queues one resumable instance-wide operation and persists its completion', async () => {
+	const f = fixture();
+	const queued = await queueGc(f.env);
+	expect(queued).toMatchObject({ state: 'pending', dryRun: false });
+	expect(f.count('object')).toBe(1);
+	expect((await queueGc(f.env, true)).id).toBe(queued.id);
+	await continueScheduledGc(f.env);
+	expect(await readGcOperation(f.db)).toMatchObject({
+		id: queued.id,
+		state: 'complete',
+		dryRun: false
+	});
+	expect(f.count('object')).toBe(0);
+});
+it('a queued preview survives refresh and completes without deleting paths or replacing GC history', async () => {
+	const f = fixture();
+	const queued = await queueGc(f.env, true);
+	expect(await readGcOperation(f.db)).toEqual(queued);
+	await continueScheduledGc(f.env);
+	expect(await readGcOperation(f.db)).toMatchObject({
+		state: 'complete',
+		dryRun: true,
+		stats: { expired_objects_reaped: 1 }
+	});
+	expect(f.count('object')).toBe(1);
+	expect(
+		f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_last_run'").get()
+	).toBeUndefined();
+});
+
+it.each([false, true])(
+	'bounds bootstrap throttling without modifying durable state (queued=%s)',
+	async (queued) => {
+		vi.useFakeTimers();
+		vi.spyOn(Math, 'random').mockReturnValue(0);
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const f = fixture();
+		if (queued) await queueGc(f.env, true);
+		const prior = f.job(),
+			before = f.totalChanges(),
+			prepare = f.db.prepare.bind(f.db);
+		const reads = vi
+			.fn()
+			.mockRejectedValue(
+				new Error(
+					'D1_ERROR: Your account is generating too much load on D1 DBs. Please back off and try again later.'
+				)
+			);
+		const spy = vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+			const stmt = prepare(sql);
+			if (sql.includes("WHERE key='gc_job'")) stmt.all = reads;
+			return stmt;
+		});
+		const pending = continueScheduledGc(f.env);
+		await vi.advanceTimersByTimeAsync(9999);
+		expect(reads).toHaveBeenCalledTimes(1);
+		expect(f.totalChanges()).toBe(before);
+		await vi.advanceTimersByTimeAsync(1);
+		await expect(pending).resolves.toBeUndefined();
+		expect(reads).toHaveBeenCalledTimes(2);
+		expect(f.totalChanges()).toBe(before);
+		expect(f.job()).toEqual(prior);
+		expect(warn.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(
+			expect.objectContaining({
+				event: 'nimbus.gc.deferred',
+				stage: 'bootstrap',
+				reason: 'resources'
+			})
+		);
+		spy.mockRestore();
+		await vi.advanceTimersByTimeAsync(60000);
+		await continueScheduledGc(f.env);
+		expect(f.job()).toBeNull();
+		expect(f.count('object')).toBe(1);
+	}
+);
+it('retries a throttled nightly checkpoint after the resource window and still starts maintenance', async () => {
+	vi.useFakeTimers();
+	vi.spyOn(Math, 'random').mockReturnValue(0);
+	const f = fixture();
+	const prepare = f.db.prepare.bind(f.db);
+	let reads = 0;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes("WHERE key='gc_job'") && ++reads === 1)
+			stmt.all = vi
+				.fn()
+				.mockRejectedValue(
+					new Error(
+						'D1_ERROR: Your account is generating too much load on D1 DBs. Please back off and try again later.'
+					)
+				);
+		return stmt;
+	});
+	const pending = continueScheduledGc(f.env, undefined, true);
+	await vi.advanceTimersByTimeAsync(10000);
+	await pending;
+	expect(f.job()).toBeNull();
+	expect(f.count('object')).toBe(0);
+	expect(await readGcOperation(f.db)).toMatchObject({ state: 'complete' });
+});
+it('preserves the existing checkpoint and releases its lock if reloading after acquisition is throttled', async () => {
+	vi.useFakeTimers();
+	vi.spyOn(Math, 'random').mockReturnValue(0);
+	const f = fixture();
+	await queueGc(f.env, true);
+	const prior = f.job(),
+		prepare = f.db.prepare.bind(f.db);
+	let reads = 0;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes("WHERE key='gc_job'") && ++reads === 2)
+			stmt.all = vi
+				.fn()
+				.mockRejectedValue(
+					new Error(
+						'D1_ERROR: Your account is generating too much load on D1 DBs. Please back off and try again later.'
+					)
+				);
+		return stmt;
+	});
+	const pending = continueScheduledGc(f.env);
+	await vi.advanceTimersByTimeAsync(15000);
+	await pending;
+	expect(f.job()).toEqual(prior);
+	expect(
+		f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_lock'").get()
+	).toBeUndefined();
+});

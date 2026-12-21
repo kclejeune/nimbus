@@ -16,7 +16,6 @@ import {
 	STORE_BEST_EFFORT_TIMEOUT_MS
 } from './store-transport';
 import { d1OverloadDelay } from './d1-pressure';
-import { withSpan } from './tracing';
 
 export const CANDIDATES_TAG = 'candidates';
 export const candidateTag = (kind: string, hash: string) =>
@@ -129,7 +128,7 @@ export async function disposeLoopback(response: Response | undefined): Promise<v
 
 /**
  * Serve a read through the CachedStore loopback when it is available, else
- * directly. Caching-layer 502s and stalled headers get one uncached
+ * directly. Caching-layer 502/520s and stalled headers get one uncached
  * attempt; source-body stalls abort the transfer so clients can retry.
  */
 export function viaStore(
@@ -164,6 +163,23 @@ export function remainingFreshMs(headers: Headers): number {
 
 const candidateFills = new ReadCoalescer<{ rows: db.LiveCacheRow[]; filledAt: number }>();
 
+/** Fresh candidate membership read from D1, coalesced across overlapping
+ * fills in the isolate. Does not charge backend-read admission: callers
+ * (serveCandidates, serveAnonymousNarInfo) already charged at store entry. */
+export function readFreshCandidates(
+	env: App.Platform['env'],
+	kind: 'nar' | 'path',
+	hash: string,
+	ctx?: ExecutionContext
+): Promise<{ rows: db.LiveCacheRow[]; filledAt: number }> {
+	return candidateFills.get(`${kind}:${stripSha256(hash)}`, async () => ({
+		rows: await hedgedReplicaRead(env.ATTIC_DB, ctx, (session) =>
+			readCandidateRows(session, kind, hash)
+		),
+		filledAt: Date.now()
+	}));
+}
+
 /** Never exposed by the gateway: candidate rows contain private cache names.
  * Charges admission itself so the uncached fallback in loadCandidates pays
  * the same as a store miss. */
@@ -175,12 +191,7 @@ export async function serveCandidates(
 	ctx?: ExecutionContext
 ): Promise<Response> {
 	await chargeBackendRead(env, request);
-	const { rows, filledAt } = await candidateFills.get(`${kind}:${stripSha256(hash)}`, async () => ({
-		rows: await hedgedReplicaRead(env.ATTIC_DB, ctx, (session) =>
-			readCandidateRows(session, kind, hash)
-		),
-		filledAt: Date.now()
-	}));
+	const { rows, filledAt } = await readFreshCandidates(env, kind, hash, ctx);
 	const response = cachedJson(
 		rows,
 		candidateTag(kind, hash),
@@ -188,52 +199,6 @@ export async function serveCandidates(
 	);
 	response.headers.set(FILLED_AT_HEADER, String(filledAt));
 	return response;
-}
-
-/** Reuse tagged membership within its stale window, with the original fill
- * time. A stale snapshot may serve this request but cannot cache a newly fresh
- * envelope; the gateway still checks visibility and confirms misses. */
-export async function candidateSnapshot(
-	env: App.Platform['env'],
-	hash: string,
-	ctx?: ExecutionContext
-): Promise<{ rows: db.LiveCacheRow[]; filledAt: number; fresh: boolean }> {
-	// The enclosing envelope fill already charged backend admission.
-	const internal = internalRequest(env, `/_meta/path/${hash}`);
-	const { response, value: rows } = await measure('candidateLoopback', () =>
-		withSpan(ctx, 'candidate snapshot loopback', () =>
-			readStoreMetadata(
-				ctx,
-				internal,
-				() => serveCandidates(internal, env, 'path', hash, ctx),
-				candidateRows,
-				(response) => response.ok && !candidateSnapshotState(response.headers).reusable
-			)
-		)
-	);
-	const snapshot = candidateSnapshotState(response.headers);
-	return {
-		rows,
-		filledAt: snapshot.filledAt,
-		fresh: snapshot.fresh
-	};
-}
-
-function candidateSnapshotState(headers: Headers) {
-	const filledAt = Number(headers.get(FILLED_AT_HEADER));
-	const elapsed = Date.now() - filledAt;
-	const policy = headers.get('Cache-Control') ?? '';
-	const maxAge = /(?:^|[\s,])max-age=(\d+)/.exec(policy);
-	const stale = Number(/(?:^|[\s,])stale-while-revalidate=(\d+)/.exec(policy)?.[1] ?? 0);
-	const age = Math.max(elapsed, (Number(headers.get('Age')) || 0) * 1000);
-	const valid =
-		filledAt > 0 && Number.isFinite(age) && elapsed >= 0 && !!maxAge && !/no-store/.test(policy);
-	const maxAgeMs = Number(maxAge?.[1] ?? 0) * 1000;
-	return {
-		filledAt,
-		fresh: valid && age < maxAgeMs,
-		reusable: valid && age < maxAgeMs + stale * 1000
-	};
 }
 
 const candidateRows = (response: Response) =>
@@ -506,18 +471,31 @@ export async function touchViaStore(
 	}
 }
 
+export function readManifest(
+	env: App.Platform['env'],
+	hash: string,
+	cacheId?: number,
+	ctx?: ExecutionContext,
+	compression?: string
+): Promise<Awaited<ReturnType<typeof db.findNarWithChunks>>> {
+	return hedgedReplicaRead(env.ATTIC_DB, ctx, (session) =>
+		db.findNarWithChunks(session, [`sha256:${hash}`, hash], cacheId, compression)
+	);
+}
+
 export async function serveManifest(
 	env: App.Platform['env'],
 	scope: string,
 	hash: string,
-	ctx?: ExecutionContext
+	ctx?: ExecutionContext,
+	compression?: string
 ): Promise<Response> {
-	const found = await hedgedReplicaRead(env.ATTIC_DB, ctx, (session) =>
-		db.findNarWithChunks(
-			session,
-			[`sha256:${hash}`, hash],
-			scope === 'public' ? undefined : Number(scope)
-		)
+	const found = await readManifest(
+		env,
+		hash,
+		scope === 'public' ? undefined : Number(scope),
+		ctx,
+		compression
 	);
 	return cachedJson(found, candidateTag('nar', hash), SHORT_CACHE_CONTROL);
 }
@@ -526,12 +504,14 @@ export async function loadManifest(
 	env: App.Platform['env'],
 	ctx: ExecutionContext | undefined,
 	hash: string,
-	cacheId?: number
+	cacheId?: number,
+	compression?: string
 ): Promise<Awaited<ReturnType<typeof db.findNarWithChunks>>> {
 	const scope = cacheId === undefined ? 'public' : String(cacheId);
-	const request = internalRequest(env, `/_manifest/${scope}/${encodeURIComponent(hash)}`);
+	const suffix = compression ? `/${encodeURIComponent(compression)}` : '';
+	const request = internalRequest(env, `/_manifest/${scope}/${encodeURIComponent(hash)}${suffix}`);
 	return internalJson(
-		await viaStore(ctx, request, () => serveManifest(env, scope, hash, ctx)),
+		await viaStore(ctx, request, () => serveManifest(env, scope, hash, ctx, compression)),
 		'NAR manifest temporarily unavailable'
 	);
 }

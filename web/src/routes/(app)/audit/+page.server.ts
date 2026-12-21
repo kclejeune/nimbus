@@ -47,7 +47,7 @@ export const load: PageServerLoad = async ({ platform, locals, url }) => {
 				 FROM audit_log a
 				 LEFT JOIN user u ON u.id = a.user_id
 				 ${where.sql}
-				 ORDER BY a.created_at DESC, a.id DESC
+				 ORDER BY a.created_at DESC, a.rowid DESC
 				 LIMIT ? OFFSET ?`
 			)
 			.bind(...where.binds, limit, (page - 1) * limit)

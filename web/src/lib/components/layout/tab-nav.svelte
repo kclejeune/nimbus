@@ -29,8 +29,10 @@
 					{#if tab.badge}
 						<span
 							class="rounded-[5px] bg-warning/15 px-1.5 text-xs font-medium text-warning tabular-nums"
-							title={tab.badgeTitle}>{tab.badge}</span
+							title={tab.badgeTitle}
 						>
+							{tab.badge}
+						</span>
 					{/if}
 				</a>
 			</li>

@@ -154,15 +154,10 @@ export async function handleTokensApi(
 
 	if (method === 'DELETE' && segments.length === 4) {
 		const id = decodeURIComponent(segments[3]);
-		// Ownership is enforced by the WHERE clause in revokeUserToken; probe
-		// first so a foreign or unknown id 404s instead of silently no-opping.
-		const owned = await env.ATTIC_DB.prepare(
-			'SELECT 1 AS x FROM api_token WHERE id = ?1 AND user_id = ?2'
-		)
-			.bind(id, minter.id)
-			.first();
-		if (!owned) return errorResponse(404, 'No such token');
-		await revokeUserToken(env.ATTIC_DB, id, minter.id, minter.id);
+		// Ownership is enforced by the WHERE clause in revokeUserToken.
+		if (!(await revokeUserToken(env.ATTIC_DB, id, minter.id, minter.id))) {
+			return errorResponse(404, 'No such token');
+		}
 		return jsonResponse({ revoked: id });
 	}
 

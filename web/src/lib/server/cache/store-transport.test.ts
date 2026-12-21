@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AdmissionError } from './admission';
+import { noteD1Overload } from './d1-pressure';
 import type { ExecutionContext } from './platform';
 import {
 	readViaStore,
@@ -8,6 +9,8 @@ import {
 	withStoreRecovery,
 	STORE_BODY_IDLE_TIMEOUT_MS,
 	STORE_HEADER_TIMEOUT_MS,
+	STORE_METADATA_HEADER_TIMEOUT_MS,
+	STORE_NARINFO_HEADER_TIMEOUT_MS,
 	STORE_BEST_EFFORT_TIMEOUT_MS
 } from './store-transport';
 
@@ -182,14 +185,103 @@ it('abandons stalled cache headers and cleans up a late response without delayin
 	expect(vi.getTimerCount()).toBe(0);
 });
 
-it('recovers from a caching-layer 502 without waiting for broken cleanup', async () => {
-	const cancel = vi.fn(() => new Promise<void>(() => {}));
-	const fetch = async () => new Response(new ReadableStream({ cancel }), { status: 502 });
+it.each(['/_meta/path/hash', '/_upstream_config/1', '/_manifest/cache/hash'])(
+	'recovers pure metadata headers promptly for %s, with one independent attempt',
+	async (path) => {
+		vi.useFakeTimers();
+		const direct = vi.fn(async () => new Response('recovered'));
+		const fetch = vi.fn(() => new Promise<Response>(() => {}));
+		const pending = readViaStore(context(fetch), new Request('https://cache.test' + path), direct);
+		await vi.advanceTimersByTimeAsync(STORE_METADATA_HEADER_TIMEOUT_MS - 1);
+		expect(direct).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(await (await pending).text()).toBe('recovered');
+		expect(direct).toHaveBeenCalledOnce();
+		expect(fetch).toHaveBeenCalledOnce();
+	}
+);
+
+it('allows a five-second upstream probe in a combined narinfo envelope, then bounds stalled headers', async () => {
+	vi.useFakeTimers();
 	const direct = vi.fn(async () => new Response('recovered'));
-	expect(await (await readViaStore(context(fetch), request(), direct)).text()).toBe('recovered');
+	const req = new Request('https://cache.test/_anonymous_narinfo_v2/hash');
+	const fetch = vi.fn(async () => {
+		await new Promise((r) => setTimeout(r, 5_500));
+		return new Response('upstream');
+	});
+	const pending = readViaStore(context(fetch), req, direct);
+	await vi.advanceTimersByTimeAsync(5_500);
+	expect(await (await pending).text()).toBe('upstream');
+	expect(direct).not.toHaveBeenCalled();
+	const stalled = readViaStore(
+		context(() => new Promise<Response>(() => {})),
+		req,
+		direct
+	);
+	await vi.advanceTimersByTimeAsync(STORE_NARINFO_HEADER_TIMEOUT_MS);
+	expect(await (await stalled).text()).toBe('recovered');
 	expect(direct).toHaveBeenCalledOnce();
-	expect(cancel).toHaveBeenCalledOnce();
 });
+
+it.each(['before', 'during'] as const)(
+	'retains the old deadline when D1 overload is observed %s a metadata wait',
+	async (when) => {
+		vi.useFakeTimers();
+		// Past times keep this file's isolate-local pressure from leaking into real-clock tests.
+		vi.setSystemTime(when === 'before' ? 100_000 : 200_000);
+		const overload = new Error('D1 DB is overloaded. Requests queued for too long.');
+		if (when === 'before') noteD1Overload(overload);
+		let resolve!: (response: Response) => void;
+		const direct = vi.fn(async () => new Response('direct'));
+		const pending = readViaStore(
+			context(
+				() =>
+					new Promise<Response>((r) => {
+						resolve = r;
+					})
+			),
+			new Request('https://cache.test/_meta/path/hash'),
+			direct
+		);
+		await vi.advanceTimersByTimeAsync(STORE_METADATA_HEADER_TIMEOUT_MS - 100);
+		if (when === 'during') noteD1Overload(overload);
+		await vi.advanceTimersByTimeAsync(101);
+		expect(direct).not.toHaveBeenCalled();
+		resolve(new Response('original read'));
+		expect(await (await pending).text()).toBe('original read');
+		expect(direct).not.toHaveBeenCalled();
+	}
+);
+
+it('keeps overload grace bounded to ten seconds and makes just one recovery attempt', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(300_000);
+	const direct = vi.fn(async () => new Response('recovered'));
+	const pending = readViaStore(
+		context(() => new Promise<Response>(() => {})),
+		new Request('https://cache.test/_meta/path/hash'),
+		direct
+	);
+	await vi.advanceTimersByTimeAsync(STORE_METADATA_HEADER_TIMEOUT_MS - 100);
+	noteD1Overload(new Error('D1 DB is overloaded'));
+	await vi.advanceTimersByTimeAsync(
+		STORE_HEADER_TIMEOUT_MS - STORE_METADATA_HEADER_TIMEOUT_MS + 100
+	);
+	expect(await (await pending).text()).toBe('recovered');
+	expect(direct).toHaveBeenCalledOnce();
+});
+
+it.each([502, 520])(
+	'recovers from a caching-layer %i without waiting for broken cleanup',
+	async (status) => {
+		const cancel = vi.fn(() => new Promise<void>(() => {}));
+		const fetch = async () => new Response(new ReadableStream({ cancel }), { status });
+		const direct = vi.fn(async () => new Response('recovered'));
+		expect(await (await readViaStore(context(fetch), request(), direct)).text()).toBe('recovered');
+		expect(direct).toHaveBeenCalledOnce();
+		expect(cancel).toHaveBeenCalledOnce();
+	}
+);
 
 it('abandons optional headers promptly without origin recovery or poisoning required reads', async () => {
 	vi.useFakeTimers();
@@ -221,19 +313,22 @@ it('abandons optional headers promptly without origin recovery or poisoning requ
 	expect(vi.getTimerCount()).toBe(0);
 });
 
-it('does not recover an optional caching-layer 502 against the origin', async () => {
-	const cancel = vi.fn(() => new Promise<void>(() => {}));
-	const direct = vi.fn();
-	await expect(
-		readBestEffortViaStore(
-			context(async () => new Response(new ReadableStream({ cancel }), { status: 502 })),
-			request(),
-			direct
-		)
-	).rejects.toBeInstanceOf(AdmissionError);
-	expect(direct).not.toHaveBeenCalled();
-	expect(cancel).toHaveBeenCalledOnce();
-});
+it.each([502, 520])(
+	'does not recover an optional caching-layer %i against the origin',
+	async (status) => {
+		const cancel = vi.fn(() => new Promise<void>(() => {}));
+		const direct = vi.fn();
+		await expect(
+			readBestEffortViaStore(
+				context(async () => new Response(new ReadableStream({ cancel }), { status })),
+				request(),
+				direct
+			)
+		).rejects.toBeInstanceOf(AdmissionError);
+		expect(direct).not.toHaveBeenCalled();
+		expect(cancel).toHaveBeenCalledOnce();
+	}
+);
 
 it('skips optional work after foreground recovery bypasses the store', async () => {
 	const fetch = vi.fn(async () => new Response(null, { status: 502 }));
@@ -468,4 +563,47 @@ it('does not retry a backend refusal or a failed uncached metadata retry', async
 		)
 	).rejects.toThrow('origin unavailable');
 	expect(direct).toHaveBeenCalledOnce();
+});
+
+it.each([429, 500, 503])(
+	'preserves an origin %i instead of multiplying backend work',
+	async (status) => {
+		const direct = vi.fn();
+		const response = await readViaStore(
+			context(async () => new Response('busy', { status })),
+			request(),
+			direct
+		);
+		expect(response.status).toBe(status);
+		expect(await response.text()).toBe('busy');
+		expect(direct).not.toHaveBeenCalled();
+	}
+);
+
+it('correlates slow successful headers with the store invocation without changing its URL', async () => {
+	vi.useFakeTimers();
+	let seen: Request | undefined;
+	const result = readViaStore(
+		context(async (r) => {
+			seen = r;
+			await new Promise((resolve) => setTimeout(resolve, 600));
+			return new Response('ok', { headers: { 'CF-Cache-Status': 'MISS' } });
+		}),
+		request(),
+		vi.fn()
+	);
+	await vi.advanceTimersByTimeAsync(600);
+	expect(await (await result).text()).toBe('ok');
+	expect(seen!.url).toBe(request().url);
+	const event = vi
+		.mocked(console.log)
+		.mock.calls.map(([s]) => JSON.parse(s))
+		.find((e) => e.event === 'nimbus.store_headers');
+	expect(event).toMatchObject({
+		requestId: seen!.headers.get('X-Nimbus-Store-Request'),
+		status: 200,
+		edge: 'MISS',
+		headerMs: expect.any(Number)
+	});
+	expect(event.requestId).toMatch(/^[0-9a-f-]{36}$/);
 });

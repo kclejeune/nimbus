@@ -35,6 +35,13 @@ export class TtlMemo<V> {
 		this.entries.delete(key);
 	}
 
+	/** Drop every entry whose key starts with `prefix`. */
+	clearPrefix(prefix: string): void {
+		for (const key of this.entries.keys()) {
+			if (key.startsWith(prefix)) this.entries.delete(key);
+		}
+	}
+
 	/** Drop every entry. */
 	clear(): void {
 		this.entries.clear();

@@ -26,10 +26,9 @@ import { parseNarInfo, parsedNarInfoSignatureValid } from '../attic/narinfo';
 import { resolveNarUrl } from '../attic/nar-url';
 import { bytesToHex, sha256HexDigest } from '../attic/nix-base32';
 import { initZstd, uploadCompressionFor, withWasmSlot, zstdDecompress } from './compression';
-import * as db from './db';
+import { NAR_CHUNK_THRESHOLD } from './chunking';
 import { recordGuard } from './metrics';
 import {
-	findExistingPaths,
 	PERSIST_MAX_COMPRESSED_BYTES,
 	PERSIST_MAX_NAR_BYTES,
 	persistIngestible,
@@ -45,6 +44,7 @@ import {
 	handleBufferedUpload,
 	handleStreamingUpload,
 	MAX_BUFFERED_SIZE,
+	probeNar,
 	UPLOAD_SLOT_BYTES,
 	uploadMemory,
 	tryLockNarProbed,
@@ -124,15 +124,28 @@ export async function persistUpstreamPath(
 	let holdsSlot = false;
 	try {
 		// The persist marker rode an edge-cached response, so re-check the
-		// registry before acting on it: an upstream removed (or re-keyed) since
-		// the entry was cached is revoked trust — do not ingest from it. Raw
-		// binding on purpose: a lagging replica could still show the removed
-		// upstream, so this revocation check must read the primary.
+		// registry on the primary before acting on it, fetching cache config
+		// and existing-object status in the same single round trip.
+		const narHashHex = sha256HexDigest(parsed.narHash);
+		const probe = narHashHex ? probeNar(env, `sha256:${narHashHex}`, ctx) : Promise.resolve(null);
+		probe.catch(() => {});
 		const registered = await env.ATTIC_DB.prepare(
-			"SELECT u.id, u.public_key FROM upstream u JOIN cache c ON c.name = ?2 LEFT JOIN cache_upstream cu ON cu.cache_id = c.id AND cu.upstream_id = u.id WHERE u.url = ?1 AND c.deleted_at IS NULL AND COALESCE(cu.mode, u.default_mode) = 'persist'"
+			'SELECT u.id AS upstream_id, u.public_key, c.id AS cache_id, c.name AS cache_name, ' +
+				'c.compression AS cache_compression, ' +
+				"EXISTS(SELECT 1 FROM object o JOIN nar n ON n.id = o.nar_id WHERE o.cache_id = c.id AND o.store_path_hash = ?3 AND n.state = 'V') AS already_exists " +
+				'FROM upstream u JOIN cache c ON c.name = ?2 ' +
+				'LEFT JOIN cache_upstream cu ON cu.cache_id = c.id AND cu.upstream_id = u.id ' +
+				"WHERE u.url = ?1 AND c.deleted_at IS NULL AND COALESCE(cu.mode, u.default_mode) = 'persist'"
 		)
-			.bind(upstreamUrl, cacheName)
-			.first<{ id: number; public_key: string }>();
+			.bind(upstreamUrl, cacheName, storePathHash)
+			.first<{
+				upstream_id: number;
+				public_key: string;
+				cache_id: number;
+				cache_name: string;
+				cache_compression: string;
+				already_exists: number;
+			}>();
 		if (!registered || !(await parsedNarInfoSignatureValid(parsed, registered.public_key))) {
 			console.warn(`pullthrough: upstream ${upstreamUrl} no longer registered; skipping ingest`);
 			return;
@@ -144,30 +157,28 @@ export async function persistUpstreamPath(
 		if (!persistIngestible(parsed)) {
 			await recordVerdicts(
 				env.ATTIC_DB,
-				registered.id,
+				registered.upstream_id,
 				[{ hash: storePathHash, verdict: VERDICT_UNPERSISTABLE }],
 				env
 			).catch(() => {});
 			return;
 		}
 
-		const narHashHex = sha256HexDigest(parsed.narHash);
 		if (!narHashHex) {
 			console.warn(`pullthrough: unsupported NarHash ${parsed.narHash} for ${storePathHash}`);
 			return;
 		}
+		if (registered.already_exists) return;
 		const compression = parsed.compression ?? 'none';
-
-		const d1 = env.ATTIC_DB;
-		// Cheapest check first: on marker re-asks for an already-ingested path
-		// this is the only query (the memo absorbs repeats within the isolate).
-		if ((await findExistingPaths(d1, cacheName, [storePathHash])).size > 0) return;
-		const cache = await db.findCache(d1, cacheName);
-		if (!cache) return;
+		const cache = {
+			id: registered.cache_id,
+			name: registered.cache_name,
+			compression: registered.cache_compression
+		};
 
 		const info: UploadNarInfo = {
 			publishTrust: {
-				upstreamId: registered.id,
+				upstreamId: registered.upstream_id,
 				publicKey: registered.public_key,
 				url: upstreamUrl
 			},
@@ -190,7 +201,7 @@ export async function persistUpstreamPath(
 		// Unlike client pushes there is no possession to prove — the metadata
 		// was signature-verified against the upstream's key, and a fresh ingest
 		// below verifies the actual bytes against the signed NarHash.
-		const existingNar = await tryLockNarProbed(env, info.nar_hash);
+		const existingNar = await tryLockNarProbed(env, info.nar_hash, probe);
 		if (existingNar) {
 			await finishDeduplicated(env, info, cache.id, existingNar.id);
 			await invalidateAfterUpload(ctx, cache, storePathHash, info.nar_hash);
@@ -213,13 +224,19 @@ export async function persistUpstreamPath(
 		}
 		const downloadCap =
 			compression === 'none' ? PERSIST_MAX_NAR_BYTES : PERSIST_MAX_COMPRESSED_BYTES;
-		let downloaded: Uint8Array | null = await readAll(res.body, downloadCap);
+		const headerLen = res.headers.get('content-length');
+		const expectedSize =
+			headerLen != null && /^\d+$/.test(headerLen) ? Number(headerLen) : undefined;
+		let downloaded: Uint8Array | null = await readAll(res.body, downloadCap, expectedSize, {
+			batch: true
+		});
 		if (!downloaded) {
 			console.warn(`pullthrough: ${parsed.storePath} exceeded the download cap; skipped`);
 			return;
 		}
 		// Transfer integrity when the narinfo names the compressed file's hash.
 		const fileHashHex = parsed.fileHash ? sha256HexDigest(parsed.fileHash) : null;
+		let verifiedFileHash: string | undefined;
 		if (fileHashHex) {
 			const digest = bytesToHex(
 				new Uint8Array(await crypto.subtle.digest('SHA-256', downloaded as BufferSource))
@@ -228,6 +245,7 @@ export async function persistUpstreamPath(
 				console.warn(`pullthrough: ${parsed.storePath} FileHash mismatch; skipped`);
 				return;
 			}
+			verifiedFileHash = digest;
 		}
 
 		let raw = downloaded;
@@ -240,14 +258,21 @@ export async function persistUpstreamPath(
 			// the signed narinfo.
 			raw = await withWasmSlot(() => zstdDecompress(raw, parsed.narSize));
 		}
-		// Drop the compressed buffer before the pipeline stages allocate.
-		downloaded = null;
+
+		// Reuse the upstream's compressed bytes directly when the codec matches
+		// and the NAR stays single-chunk (< NAR_CHUNK_THRESHOLD), avoiding a
+		// multi-second WASM level-9 recompression pass.
+		const kind = uploadCompressionFor(cache.compression);
+		const precompressed =
+			compression === kind && raw.length < NAR_CHUNK_THRESHOLD
+				? { data: downloaded, fileHash: verifiedFileHash }
+				: undefined;
+		if (!precompressed) downloaded = null;
 
 		// The native pipeline from here: NarHash verification, FastCDC chunking
 		// past the threshold, recompression per cache config, row linking. Large
 		// bodies go through the streaming path, whose bounded chunk admission
 		// keeps peak memory flat.
-		const kind = uploadCompressionFor(cache.compression);
 		const response =
 			raw.length > MAX_BUFFERED_SIZE
 				? await handleStreamingUpload(
@@ -257,7 +282,7 @@ export async function persistUpstreamPath(
 						cache.id,
 						kind
 					)
-				: await handleBufferedUpload(env, info, cache.id, kind, raw);
+				: await handleBufferedUpload(env, info, cache.id, kind, raw, undefined, precompressed);
 		if (!response.ok) {
 			console.warn(`pullthrough: pipeline rejected ${parsed.storePath}: ${await response.text()}`);
 			return;

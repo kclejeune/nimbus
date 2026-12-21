@@ -33,8 +33,10 @@
 						<td>
 							<a
 								href="/{grant.subjectType === 'group' ? 'groups' : 'users'}/{grant.subjectId}"
-								class="row-link">{grant.subjectLabel}</a
+								class="row-link"
 							>
+								{grant.subjectLabel}
+							</a>
 						</td>
 						<td class="text-muted-foreground">{formatGrantActions(grant.actions)}</td>
 						<td>
@@ -42,9 +44,9 @@
 								<span class="text-muted-foreground">This cache</span>
 							{:else}
 								<code class="code-chip">{grant.pattern}</code>
-								<span class="ml-1 text-xs text-muted-foreground"
-									>Pattern grant. Edit on the subject's page.</span
-								>
+								<span class="ml-1 text-xs text-muted-foreground">
+									Pattern grant. Edit on the subject's page.
+								</span>
 							{/if}
 						</td>
 						<td class="!py-1 text-right">

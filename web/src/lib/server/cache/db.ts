@@ -360,7 +360,8 @@ export async function findObjectWithChunks(
 export async function findNarWithChunks(
 	db: D1Database,
 	narHashes: string[],
-	cacheId?: number
+	cacheId?: number,
+	preferredCompression?: string
 ): Promise<NarWithChunks | null> {
 	const placeholders = narHashes.map((_, i) => `?${i + 1}`).join(', ');
 	// Bind list first so the scope placeholder index falls out of it rather
@@ -397,11 +398,20 @@ export async function findNarWithChunks(
 			.bind(...args)
 	);
 	if (results.length === 0) return null;
-	// Prefer the earliest hash spelling that matched, then the lowest nar id.
+	// Prefer a representation matching the extension named by narinfo (when
+	// multiple codecs coexist for the same raw hash, normalizing legacy short
+	// spellings like gz/br), then earliest hash spelling, then lowest nar id.
+	const canonicalCodec = (c: string) => (c === 'gz' ? 'gzip' : c === 'br' ? 'brotli' : c);
+	const targetCodec = preferredCompression ? canonicalCodec(preferredCompression) : undefined;
 	const rank = new Map(narHashes.map((h, i) => [h, i]));
 	results.sort(
 		(a, b) =>
-			(rank.get(a.nar_hash) ?? Infinity) - (rank.get(b.nar_hash) ?? Infinity) || a.nar_id - b.nar_id
+			(targetCodec
+				? Number(canonicalCodec(b.nar_compression) === targetCodec) -
+					Number(canonicalCodec(a.nar_compression) === targetCodec)
+				: 0) ||
+			(rank.get(a.nar_hash) ?? Infinity) - (rank.get(b.nar_hash) ?? Infinity) ||
+			a.nar_id - b.nar_id
 	);
 	const chosen = results[0].nar_id;
 	const rows = results.filter((r) => r.nar_id === chosen);
@@ -652,9 +662,27 @@ export interface NewNar {
 	state: string;
 	nar_hash: string;
 	nar_size: number;
+	file_size?: number | null;
 	compression: string;
 	num_chunks: number;
 }
+
+/**
+ * Subquery computing a `nar` row's exact compressed byte total from its linked
+ * chunks (`NULL` if no chunks or any chunk's size is unknown/damaged).
+ */
+export const NAR_FILE_SIZE_SUBQUERY =
+	'(SELECT CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(ch.file_size) THEN SUM(ch.file_size) END ' +
+	'FROM chunkref cr JOIN chunk ch ON ch.id = cr.chunk_id WHERE cr.nar_id = nar.id)';
+
+/**
+ * Stored (compressed) bytes for a `nar` row aliased as `n`: reads the
+ * denormalized `n.file_size` column directly and only falls back to summing
+ * `chunkref -> chunk` for unbackfilled or damaged rows (`file_size IS NULL`).
+ * SQLite short-circuits COALESCE when the first argument is non-null.
+ */
+export const NAR_FILE_SIZE_EXPR =
+	'COALESCE(n.file_size, (SELECT SUM(ch.file_size) FROM chunkref cr JOIN chunk ch ON ch.id = cr.chunk_id WHERE cr.nar_id = n.id), 0)';
 
 /**
  * A NAR row addressed by a statement: its id, or — for the row inserted by
@@ -681,11 +709,19 @@ function narRefBind(ref: NarRef): number | string {
 export function insertNarStmt(db: D1Database, nar: NewNar): D1PreparedStatement {
 	return db
 		.prepare(
-			'INSERT INTO nar (state, nar_hash, nar_size, compression, num_chunks, ' +
-				'completeness_hint, holders_count, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6) ' +
+			'INSERT INTO nar (state, nar_hash, nar_size, file_size, compression, num_chunks, ' +
+				'completeness_hint, holders_count, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7) ' +
 				'RETURNING id'
 		)
-		.bind(nar.state, nar.nar_hash, nar.nar_size, nar.compression, nar.num_chunks, nowRfc3339());
+		.bind(
+			nar.state,
+			nar.nar_hash,
+			nar.nar_size,
+			nar.file_size ?? null,
+			nar.compression,
+			nar.num_chunks,
+			nowRfc3339()
+		);
 }
 
 /** The id an insertNarStmt returned within a batch. */
@@ -808,14 +844,23 @@ export async function markChunkDamaged(
 	id: number,
 	remoteFile: string
 ): Promise<boolean> {
-	const result = await dbRun(
+	const results = await dbBatch(db, [
 		db
 			.prepare(
 				'UPDATE chunk SET file_hash = NULL, file_size = NULL WHERE id = ?1 AND remote_file = ?2'
 			)
+			.bind(id, remoteFile),
+		// Clear denormalized totals on every NAR referencing this chunk so cache
+		// budgets and stats drop the damaged chunk's old bytes immediately.
+		db
+			.prepare(
+				'UPDATE nar SET file_size = NULL WHERE file_size IS NOT NULL ' +
+					'AND id IN (SELECT DISTINCT nar_id FROM chunkref WHERE chunk_id = ?1) ' +
+					'AND EXISTS (SELECT 1 FROM chunk WHERE id = ?1 AND remote_file = ?2 AND file_size IS NULL)'
+			)
 			.bind(id, remoteFile)
-	);
-	return (result.meta?.changes ?? 0) > 0;
+	]);
+	return (results[0].meta?.changes ?? 0) > 0;
 }
 
 /** The pointer and retirement job commit together. The journal also witnesses
@@ -841,6 +886,13 @@ export async function repairChunkFile(
 			),
 		db
 			.prepare(
+				`UPDATE nar SET file_size = ${NAR_FILE_SIZE_SUBQUERY} ` +
+					'WHERE id IN (SELECT DISTINCT nar_id FROM chunkref WHERE chunk_id = ?1) ' +
+					"AND EXISTS (SELECT 1 FROM chunk WHERE id = ?1 AND remote_file = ?2 AND state = 'V')"
+			)
+			.bind(id, file.remote_file),
+		db
+			.prepare(
 				"INSERT OR IGNORE INTO chunk_repair (new_key, chunk_id, old_key) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM chunk WHERE id = ?2 AND remote_file = ?4 AND state = 'V')"
 			)
 			.bind(
@@ -851,7 +903,7 @@ export async function repairChunkFile(
 			),
 		db.prepare('SELECT 1 FROM chunk_repair WHERE new_key = ?1').bind(file.remote_file_id)
 	]);
-	return results[2].results.length > 0;
+	return results[3].results.length > 0;
 }
 
 export interface ChunkRepair {
@@ -882,10 +934,29 @@ export async function objectsReferencingChunk(
 	).results;
 }
 
+const JSON_BATCH = 500;
+
 /** Statement form so a NAR's fresh chunks publish inside the link batch —
  * one primary transaction per NAR instead of one per chunk. Idempotent. */
 export function publishChunkStmt(db: D1Database, id: number): D1PreparedStatement {
 	return db.prepare("UPDATE chunk SET state = 'V' WHERE id = ?1 AND state = 'P'").bind(id);
+}
+
+/** Set-based publish for multiple fresh chunk rows in one statement per window. */
+export function publishChunksStmts(db: D1Database, ids: number[]): D1PreparedStatement[] {
+	if (ids.length === 0) return [];
+	if (ids.length === 1) return [publishChunkStmt(db, ids[0])];
+	const stmts: D1PreparedStatement[] = [];
+	for (let i = 0; i < ids.length; i += JSON_BATCH) {
+		stmts.push(
+			db
+				.prepare(
+					"UPDATE chunk SET state = 'V' WHERE id IN (SELECT value FROM json_each(?1)) AND state = 'P'"
+				)
+				.bind(JSON.stringify(ids.slice(i, i + JSON_BATCH)))
+		);
+	}
+	return stmts;
 }
 
 export async function publishChunk(db: D1Database, id: number): Promise<void> {
@@ -903,20 +974,54 @@ export async function settleChunks(
 	chunks: { id: number; publish: boolean }[]
 ): Promise<void> {
 	if (chunks.length === 0) return;
-	await runBatched(
-		db,
-		chunks.map(({ id, publish }) =>
-			publish
-				? db
-						.prepare(
-							"UPDATE chunk SET state = CASE WHEN state = 'P' THEN 'V' ELSE state END, " +
-								'holders_count = MAX(holders_count - 1, 0) WHERE id = ?1'
-						)
-						.bind(id)
-				: releaseChunkLockStmt(db, id)
-		),
-		ONCE
-	);
+	const grouped = new Map<number, { count: number; publish: boolean }>();
+	for (const { id, publish } of chunks) {
+		const entry = grouped.get(id);
+		if (entry) {
+			entry.count++;
+			if (publish) entry.publish = true;
+		} else {
+			grouped.set(id, { count: 1, publish });
+		}
+	}
+	if (grouped.size === 1) {
+		const [[id, { count, publish }]] = grouped;
+		if (count === 1) {
+			await runBatched(
+				db,
+				[
+					publish
+						? db
+								.prepare(
+									"UPDATE chunk SET state = CASE WHEN state = 'P' THEN 'V' ELSE state END, " +
+										'holders_count = MAX(holders_count - 1, 0) WHERE id = ?1'
+								)
+								.bind(id)
+						: releaseChunkLockStmt(db, id)
+				],
+				ONCE
+			);
+			return;
+		}
+	}
+	const entries = [...grouped.entries()].map(([i, { count: n, publish }]) => ({
+		i,
+		n,
+		p: publish ? 1 : 0
+	}));
+	const stmts: D1PreparedStatement[] = [];
+	for (let i = 0; i < entries.length; i += JSON_BATCH) {
+		stmts.push(
+			db
+				.prepare(
+					"UPDATE chunk SET state = CASE WHEN json_extract(j.value, '$.p') = 1 AND state = 'P' THEN 'V' ELSE state END, " +
+						"holders_count = MAX(holders_count - CAST(json_extract(j.value, '$.n') AS INTEGER), 0) " +
+						"FROM json_each(?1) j WHERE chunk.id = CAST(json_extract(j.value, '$.i') AS INTEGER)"
+				)
+				.bind(JSON.stringify(entries.slice(i, i + JSON_BATCH)))
+		);
+	}
+	await runBatched(db, stmts, ONCE);
 }
 
 /** The GC mutex serializes reapers; this claim serializes GC against uploads
@@ -996,6 +1101,40 @@ export function insertChunkRefStmt(
 				'(SELECT id FROM chunk WHERE chunk_hash = ?4 AND compression = ?5)), ?4, ?5)'
 		)
 		.bind(narRefBind(nar), seq, chunkId, chunkHash, compression);
+}
+
+/** Set-based chunkref inserts so large chunked NARs fit in one atomic batch. */
+export function insertChunkRefsStmts(
+	db: D1Database,
+	nar: NarRef,
+	refs: { seq: number; chunkId: number | null; chunkHash: string }[],
+	compression: string
+): D1PreparedStatement[] {
+	if (refs.length === 0) return [];
+	if (refs.length === 1) {
+		return [
+			insertChunkRefStmt(db, nar, refs[0].seq, refs[0].chunkId, refs[0].chunkHash, compression)
+		];
+	}
+	const stmts: D1PreparedStatement[] = [];
+	for (let i = 0; i < refs.length; i += JSON_BATCH) {
+		const window = refs
+			.slice(i, i + JSON_BATCH)
+			.map((r) => ({ s: r.seq, i: r.chunkId, h: r.chunkHash }));
+		stmts.push(
+			db
+				.prepare(
+					'INSERT INTO chunkref (nar_id, seq, chunk_id, chunk_hash, compression) ' +
+						`SELECT ${narRefSql(nar, 1)}, ` +
+						"CAST(json_extract(j.value, '$.s') AS INTEGER), " +
+						"COALESCE(CAST(json_extract(j.value, '$.i') AS INTEGER), " +
+						"(SELECT id FROM chunk WHERE chunk_hash = json_extract(j.value, '$.h') AND compression = ?2)), " +
+						"json_extract(j.value, '$.h'), ?2 FROM json_each(?3) j"
+				)
+				.bind(narRefBind(nar), compression, JSON.stringify(window))
+		);
+	}
+	return stmts;
 }
 
 export interface NewObject {
@@ -1084,11 +1223,25 @@ export async function objectPublished(
 	return attached !== null;
 }
 
+/** Recompute nar.file_size from the linked chunk rows inside the publication transaction. */
+export function syncNarFileSizeStmt(db: D1Database, nar: NarRef): D1PreparedStatement {
+	return db
+		.prepare(`UPDATE nar SET file_size = ${NAR_FILE_SIZE_SUBQUERY} WHERE id = ${narRefSql(nar, 1)}`)
+		.bind(narRefBind(nar));
+}
+
 export function updateNarStateStmt(
 	db: D1Database,
 	nar: NarRef,
 	state: string
 ): D1PreparedStatement {
+	if (state === 'V') {
+		return db
+			.prepare(
+				`UPDATE nar SET state = ?1, file_size = ${NAR_FILE_SIZE_SUBQUERY} WHERE id = ${narRefSql(nar, 2)}`
+			)
+			.bind(state, narRefBind(nar));
+	}
 	return db
 		.prepare(`UPDATE nar SET state = ?1 WHERE id = ${narRefSql(nar, 2)}`)
 		.bind(state, narRefBind(nar));
@@ -1108,10 +1261,10 @@ export async function cachesHoldingChunks(
 	compression: string
 ): Promise<Map<string, ChunkHolder[]>> {
 	const holders = new Map<string, ChunkHolder[]>();
+	if (chunkHashes.length === 0) return holders;
 	const stmts: D1PreparedStatement[] = [];
-	for (let i = 0; i < chunkHashes.length; i += PARAM_BATCH) {
-		const batch = chunkHashes.slice(i, i + PARAM_BATCH);
-		const placeholders = batch.map((_, j) => `?${j + 2}`).join(', ');
+	for (let i = 0; i < chunkHashes.length; i += JSON_BATCH) {
+		const batch = chunkHashes.slice(i, i + JSON_BATCH);
 		stmts.push(
 			db
 				.prepare(
@@ -1120,9 +1273,9 @@ export async function cachesHoldingChunks(
 						"JOIN nar n ON n.id = cr.nar_id AND n.state = 'V' " +
 						'JOIN object o ON o.nar_id = n.id AND o.detached_at IS NULL ' +
 						'JOIN cache c ON c.id = o.cache_id AND c.deleted_at IS NULL ' +
-						`WHERE ch.compression = ?1 AND ch.state = 'V' AND ch.chunk_hash IN (${placeholders})`
+						"WHERE ch.compression = ?1 AND ch.state = 'V' AND ch.chunk_hash IN (SELECT value FROM json_each(?2))"
 				)
-				.bind(compression, ...batch)
+				.bind(compression, JSON.stringify(batch))
 		);
 	}
 	for (let i = 0; i < stmts.length; i += STMT_BATCH) {
@@ -1214,22 +1367,34 @@ export async function tryLockChunk(
 	return row ?? null;
 }
 
-/** Lock many chunks in one batch round-trip; returns rows keyed by chunk_hash. */
+/** Lock many chunks in one set-based batch; returns rows keyed by chunk_hash. */
 export async function tryLockChunks(
 	db: D1Database,
 	chunkHashes: string[],
 	compression: string
 ): Promise<Map<string, ChunkRow>> {
 	const locked = new Map<string, ChunkRow>();
-	for (let i = 0; i < chunkHashes.length; i += STMT_BATCH) {
-		const window = chunkHashes.slice(i, i + STMT_BATCH);
-		const results = await dbBatch<ChunkRow>(
-			db,
-			window.map((hash) => tryLockChunkStmt(db, hash, compression))
+	if (chunkHashes.length === 0) return locked;
+	const unique = [...new Set(chunkHashes)];
+	const now = nowRfc3339();
+	const stmts: D1PreparedStatement[] = [];
+	for (let i = 0; i < unique.length; i += JSON_BATCH) {
+		stmts.push(
+			db
+				.prepare(
+					'UPDATE chunk SET holders_count = holders_count + 1, held_at = ?3 ' +
+						"WHERE compression = ?2 AND state = 'V' AND chunk_hash IN (SELECT value FROM json_each(?1)) " +
+						'RETURNING id, state, chunk_hash, chunk_size, file_hash, file_size, compression, remote_file'
+				)
+				.bind(JSON.stringify(unique.slice(i, i + JSON_BATCH)), compression, now)
 		);
+	}
+	for (let i = 0; i < stmts.length; i += STMT_BATCH) {
+		const results = await dbBatch<ChunkRow>(db, stmts.slice(i, i + STMT_BATCH));
 		for (const result of results) {
-			const row = result.results?.[0];
-			if (row) locked.set(row.chunk_hash, row);
+			for (const row of result.results ?? []) {
+				locked.set(row.chunk_hash, row);
+			}
 		}
 	}
 	return locked;
@@ -1243,14 +1408,31 @@ function releaseChunkLockStmt(db: D1Database, chunkId: number): D1PreparedStatem
 		.bind(chunkId);
 }
 
-/** Release many chunk holds in one batch round-trip. */
+/** Release many chunk holds in one set-based batch round-trip. */
 export async function releaseChunkLocksById(db: D1Database, chunkIds: number[]): Promise<void> {
 	if (chunkIds.length === 0) return;
-	await runBatched(
-		db,
-		chunkIds.map((id) => releaseChunkLockStmt(db, id)),
-		ONCE
-	);
+	const counts = new Map<number, number>();
+	for (const id of chunkIds) counts.set(id, (counts.get(id) ?? 0) + 1);
+	if (counts.size === 1) {
+		const [[id, n]] = counts;
+		if (n === 1) {
+			await runBatched(db, [releaseChunkLockStmt(db, id)], ONCE);
+			return;
+		}
+	}
+	const entries = [...counts.entries()].map(([i, n]) => ({ i, n }));
+	const stmts: D1PreparedStatement[] = [];
+	for (let i = 0; i < entries.length; i += JSON_BATCH) {
+		stmts.push(
+			db
+				.prepare(
+					"UPDATE chunk SET holders_count = MAX(holders_count - CAST(json_extract(j.value, '$.n') AS INTEGER), 0) " +
+						"FROM json_each(?1) j WHERE chunk.id = CAST(json_extract(j.value, '$.i') AS INTEGER)"
+				)
+				.bind(JSON.stringify(entries.slice(i, i + JSON_BATCH)))
+		);
+	}
+	await runBatched(db, stmts, ONCE);
 }
 
 export interface CacheUpdate {

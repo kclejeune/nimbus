@@ -168,8 +168,9 @@
 								<a
 									href={row.cache.href}
 									class="font-mono text-[0.8125rem] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-									>{row.cache.name}</a
 								>
+									{row.cache.name}
+								</a>
 							{/if}
 						</td>
 					{/if}

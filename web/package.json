@@ -130,37 +130,37 @@
 		}
 	},
 	"devDependencies": {
-		"@cloudflare/workers-types": "^5.20261010.1",
-		"@fontsource-variable/instrument-sans": "^5.3.0",
-		"@fontsource-variable/jetbrains-mono": "^5.3.0",
+		"@cloudflare/workers-types": "^5.20261216.1",
+		"@fontsource-variable/instrument-sans": "^5.3.1",
+		"@fontsource-variable/jetbrains-mono": "^5.3.1",
 		"@internationalized/date": "^3.12.4",
-		"@lucide/svelte": "^1.61.0",
-		"@sveltejs/adapter-cloudflare": "^8.0.1",
-		"@sveltejs/kit": "^3.1.0",
-		"@sveltejs/vite-plugin-svelte": "^7.3.1",
+		"@lucide/svelte": "^1.94.0",
+		"@sveltejs/adapter-cloudflare": "^8.0.2",
+		"@sveltejs/kit": "^3.5.3",
+		"@sveltejs/vite-plugin-svelte": "^7.3.3",
 		"@tailwindcss/forms": "^0.5.11",
 		"@tailwindcss/typography": "^0.5.19",
-		"@tailwindcss/vite": "^4.3.0",
+		"@tailwindcss/vite": "^4.3.5",
 		"@types/d3-scale": "^4.0.9",
 		"@types/d3-shape": "^3.2.0",
-		"@types/node": "^26.6.5",
+		"@types/node": "^26.6.12",
 		"@typescript/native": "npm:typescript@^7.0.2",
-		"bits-ui": "^2.19.5",
-		"d3-scale": "^4.0.2",
-		"d3-shape": "^3.2.0",
+		"bits-ui": "^2.24.1",
+		"d3-scale": "^4.0.3",
+		"d3-shape": "^3.2.1",
 		"drizzle-kit": "^0.31.11",
-		"layerchart": "^2.6.1",
-		"prettier": "^3.9.10",
-		"prettier-plugin-svelte": "^4.1.0",
+		"layerchart": "^2.17.0",
+		"prettier": "^3.10.3",
+		"prettier-plugin-svelte": "^4.2.0",
 		"prettier-plugin-tailwindcss": "^0.8.0",
-		"svelte": "^5.57.2",
-		"svelte-check": "^4.7.7",
+		"svelte": "^5.61.1",
+		"svelte-check": "^4.8.1",
 		"tailwindcss": "^4.3.0",
 		"typescript": "^6.0.3",
-		"vite": "^8.3.5",
+		"vite": "^8.4.4",
 		"vitest": "^5.0.3",
 		"wireit": "^0.15.0",
-		"wrangler": "^4.149.0"
+		"wrangler": "^4.176.0"
 	},
 	"overrides": {
 		"runed@^0.35.1": "^0.38.0",
@@ -173,6 +173,9 @@
 		},
 		"miniflare": {
 			"undici": "^7.30.1"
+		},
+		"svelte-toolbelt@^0.10.6": {
+			"runed": "^0.38.0"
 		}
 	},
 	"allowScripts": {
@@ -184,13 +187,13 @@
 		"esbuild@0.28.2": true
 	},
 	"dependencies": {
-		"better-auth": "~1.7.14",
+		"better-auth": "~1.7.30",
 		"clsx": "^2.1.1",
 		"drizzle-orm": "^0.45.4",
-		"jose": "^6.2.13",
+		"jose": "^6.3.1",
 		"mode-watcher": "^1.1.0",
-		"svelte-sonner": "^1.2.1",
-		"tailwind-merge": "^3.7.0",
+		"svelte-sonner": "^1.2.3",
+		"tailwind-merge": "^3.7.3",
 		"tailwind-variants": "^3.3.1"
 	},
 	"cloudflare": {

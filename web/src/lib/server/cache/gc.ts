@@ -7,9 +7,21 @@
 // Every sweep is idempotent; passes are ordered so each exposes work for the
 // next (retention deletes objects -> orphans NARs -> orphans chunks -> R2).
 
-import { claimOrphanChunks, chunkKey, dbRun, PARAM_BATCH, pruneRevokedTokens, dbBatch } from './db';
+import {
+	claimOrphanChunks,
+	chunkKey,
+	dbRun,
+	dbFirst,
+	isTransientD1Error,
+	NAR_FILE_SIZE_EXPR,
+	NAR_FILE_SIZE_SUBQUERY,
+	PARAM_BATCH,
+	pruneRevokedTokens,
+	readSession,
+	dbBatch
+} from './db';
+import { sleep, type ExecutionContext } from './platform';
 import { allLiveUpstreams, filterUpstreamPaths, VERDICT_ABSENT } from './missing-paths';
-import { type ExecutionContext } from './platform';
 import { AsyncMemo } from './async-memo';
 import { PURGE_TAG_LIMIT } from './purge';
 import { instanceStats, type InstanceStats } from './stats';
@@ -18,8 +30,8 @@ import { candidateTag } from './metadata';
 import { narinfoTag } from './store';
 import { readRpcResult } from './rpc';
 import { retentionCutoff } from './retention-explain';
-import { INTEGRITY_PUSH_GRACE_MS } from './closure-repair';
-import { runBrokenClosureGc } from './broken-closure-gc';
+import { INTEGRITY_PUSH_GRACE_MS, referenceWindow } from './closure-repair';
+import { runBrokenClosureGc, type BrokenGcProgress } from './broken-closure-gc';
 import { replayPathPurges } from './closure-purge';
 import {
 	GcDeferred,
@@ -43,6 +55,10 @@ const ABANDONED_CACHE_GRACE_SECS = 7 * 24 * 60 * 60;
 const UPSTREAM_ABSENT_TTL_SECS = 24 * 60 * 60;
 const UPSTREAM_PRESENT_TTL_SECS = 90 * 24 * 60 * 60;
 const REF_SYNC_BATCH = 50;
+// Bound ordinary fanout before committing a batch, rather than discovering
+// thousands of edge writes only after the SQL-time pacer has allowed them.
+// One large object's edges stay atomic with its watermark and may exceed this.
+const REF_SYNC_MAX_REFS = 250;
 const R2_DELETE_BATCH = 1000;
 /**
  * Doomed objects fetched per evaluation of the reachability CTE in the
@@ -60,6 +76,7 @@ const MAX_EVICTION_ROUNDS = 50;
 const MAX_GLOBAL_EVICTION_ROUNDS = 100;
 
 export interface GcStats {
+	advisory_phases_deferred: number;
 	abandoned_caches_reaped: number;
 	detached_objects_reaped: number;
 	expired_objects_reaped: number;
@@ -84,6 +101,7 @@ export interface GcStats {
 
 /** Compact form of the closure-integrity report persisted for the dashboard. */
 export interface GcIntegritySummary {
+	deferred?: boolean;
 	/** Live objects with a Reference neither local nor upstream-covered. */
 	incompleteObjects: number;
 	/** Store paths of up to INTEGRITY_EXAMPLE_LIMIT affected objects. */
@@ -108,6 +126,7 @@ const INTEGRITY_EXAMPLE_LIMIT = 20;
 
 function emptyStats(): GcStats {
 	return {
+		advisory_phases_deferred: 0,
 		abandoned_caches_reaped: 0,
 		detached_objects_reaped: 0,
 		expired_objects_reaped: 0,
@@ -214,11 +233,26 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcStats> {
 }
 
 interface GcProgress {
+	dryRun?: boolean;
+	advisoryFailures?: number;
 	phase: number;
 	cacheAfter: number;
 	rootAfter?: number;
 	orphanPrepared?: boolean;
 	chunkAfter?: number;
+	narSizeAfter?: number;
+	upstreamPrune?: UpstreamPruneProgress;
+	brokenCacheId?: number;
+	brokenWork?: BrokenGcProgress;
+	integrityWork?: {
+		cutoff: string;
+		probed: boolean;
+		probeAfter?: string;
+		probeCount?: number;
+		after: number;
+		count: number;
+		examples: string[];
+	};
 	stats: GcStats;
 	integrity: GcIntegritySummary | null;
 	nextAt: number;
@@ -226,6 +260,92 @@ interface GcProgress {
 }
 const GC_JOB_KEY = 'gc_job';
 const GC_SLICE_MS = 20_000;
+const GC_PHASE_LABELS = [
+	'Updating references',
+	'Checking deleted caches',
+	'Checking pins',
+	'Checking detached paths',
+	'Checking cache retention',
+	'Checking global limits',
+	'Checking broken closures',
+	'Checking dependency coverage',
+	'Reclaiming unreferenced storage',
+	'Pruning expired tokens',
+	'Pruning upstream checks',
+	'Refreshing root statistics',
+	'Refreshing usage',
+	'Invalidating cached entries',
+	'Saving results',
+	'Updating query statistics'
+];
+export interface GcOperation {
+	id: string;
+	state: 'pending' | 'complete';
+	dryRun: boolean;
+	phase: string;
+	requestedAt: string;
+	completedAt?: string;
+	nextAt?: number;
+	stats: GcStats;
+}
+function gcOperation(job: GcProgress): GcOperation {
+	return {
+		id: job.startedAt,
+		state: 'pending',
+		dryRun: !!job.dryRun,
+		phase: GC_PHASE_LABELS[job.phase] ?? 'Finishing',
+		requestedAt: job.startedAt,
+		nextAt: job.nextAt,
+		stats: job.stats
+	};
+}
+export async function readGcOperation(db: D1): Promise<GcOperation | null> {
+	const rows = await db
+		.prepare("SELECT key,value FROM server_config WHERE key IN ('gc_job','gc_last_operation')")
+		.all<{ key: string; value: string }>();
+	const active = rows.results.find((r) => r.key === 'gc_job');
+	if (active) return gcOperation(JSON.parse(active.value));
+	const last = rows.results.find((r) => r.key === 'gc_last_operation');
+	return last ? JSON.parse(last.value) : null;
+}
+/** Queue quickly; cron owns continuation and results survive browser reloads. */
+export async function queueGc(env: Env, dryRun = false): Promise<GcOperation> {
+	const db = env.ATTIC_DB;
+	const lock = await acquireGcLock(db);
+	if (!lock) {
+		const current = await readGcOperation(db);
+		if (current?.state === 'pending') return current;
+		throw new Error('Maintenance is busy. Please retry shortly.');
+	}
+	try {
+		const current = await readGcOperation(db);
+		if (current?.state === 'pending') return current;
+		if (!dryRun) {
+			const retry = await claimManualGcSlot(db);
+			if (retry)
+				throw new Error(`Garbage collection was requested recently. Retry in ${retry} seconds.`);
+		}
+		const job: GcProgress = {
+			phase: 0,
+			cacheAfter: 0,
+			stats: emptyStats(),
+			integrity: null,
+			nextAt: Date.now(),
+			startedAt: new Date().toISOString(),
+			dryRun
+		};
+		await dbRun(
+			db
+				.prepare(
+					"INSERT INTO server_config(key,value) VALUES('gc_job',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+				)
+				.bind(JSON.stringify(job))
+		);
+		return gcOperation(job);
+	} finally {
+		await releaseGcLock(db, lock);
+	}
+}
 
 /** Cron continuations read this one small row while idle. A job never resets
  * at midnight: an unfinished run resumes before another one is started. */
@@ -235,16 +355,27 @@ export async function continueScheduledGc(
 	start = false
 ): Promise<void> {
 	const db = env.ATTIC_DB;
-	const load = async (): Promise<GcProgress | null> => {
-		const row = await db
-			.prepare(`SELECT value FROM server_config WHERE key='${GC_JOB_KEY}'`)
-			.first<{ value: string }>();
+	const read = () =>
+		dbFirst<{ value: string }>(
+			db.prepare(`SELECT value FROM server_config WHERE key='${GC_JOB_KEY}'`),
+			{ attempts: 1 }
+		);
+	const load = async (retry = false): Promise<GcProgress | null> => {
+		let row;
+		try {
+			row = await read();
+		} catch (error) {
+			if (!retry || !isTransientD1Error(error, true)) throw error;
+			const delayMs = isGcResourceError(error)
+				? GC_WINDOW_MS + Math.random() * 5_000
+				: 250 + Math.random() * 250;
+			console.warn(JSON.stringify({ event: 'nimbus.gc.bootstrap_retry', delayMs, start }));
+			await sleep(delayMs);
+			row = await read();
+		}
 		return row ? (JSON.parse(row.value) as GcProgress) : null;
 	};
-	const pending = await load();
-	if ((!pending && !start) || (pending && pending.nextAt > Date.now())) return;
-	const lock = await acquireGcLock(db);
-	if (!lock) return;
+	let lock: string | null = null;
 	const pacer = new GcPacer(true, Date.now() + GC_SLICE_MS);
 	let job: GcProgress | null = null;
 	const save = () =>
@@ -258,6 +389,10 @@ export async function continueScheduledGc(
 			{ attempts: 1 }
 		);
 	try {
+		const pending = await load(true);
+		if ((!pending && !start) || (pending && pending.nextAt > Date.now())) return;
+		lock = await acquireGcLock(db);
+		if (!lock) return;
 		job = await load();
 		if (!job && !start) return;
 		if (job && job.nextAt > Date.now()) return;
@@ -273,9 +408,13 @@ export async function continueScheduledGc(
 		const started = Date.now();
 		const paced = { ...env, ATTIC_DB: pacedGcDatabase(db, pacer) };
 		const yieldRefs = () => pacer.resumeAt > Date.now() || Date.now() - started >= GC_SLICE_MS;
-		const checkpoint = async () => {
+		let lastSavedAt = started;
+		const checkpoint = async (force = false) => {
 			pacer.check();
-			await save();
+			if (force || Date.now() - lastSavedAt >= 5_000) {
+				await save();
+				lastSavedAt = Date.now();
+			}
 			gcCheckpoint(paced.ATTIC_DB);
 		};
 		const cacheDone = async (id: number) => {
@@ -288,7 +427,12 @@ export async function continueScheduledGc(
 		};
 		const phases = gcPhases(
 			paced,
-			{ ctx, automaticBrokenPurge: true },
+			{
+				ctx,
+				dryRun: !!job.dryRun,
+				automaticBrokenPurge: !job.dryRun,
+				integrityReport: !job.dryRun
+			},
 			job,
 			undefined,
 			yieldRefs,
@@ -302,25 +446,44 @@ export async function continueScheduledGc(
 			pacer.check(); // A pass may have caught the deferred D1 error internally.
 			if (complete !== false) {
 				job.phase++;
+				job.advisoryFailures = 0;
 				job.cacheAfter = 0;
 				job.rootAfter = 0;
 				job.chunkAfter = 0;
+				job.narSizeAfter = 0;
 				job.orphanPrepared = false;
 			}
 			job.nextAt = Math.max(Date.now(), pacer.resumeAt);
 			await save();
+			const budgets = pacer.budgets;
+			const yielded = complete === false || job.nextAt > Date.now() || budgets.includes('deadline');
 			console.log(
 				JSON.stringify({
 					event: 'nimbus.gc.phase',
 					phase: name,
 					complete: complete !== false,
 					startedAt: job.startedAt,
+					yielded,
+					budgets: yielded ? budgets : undefined,
 					...pacer.totals
 				})
 			);
-			if (complete === false || job.nextAt > Date.now() || Date.now() - started >= GC_SLICE_MS)
-				return;
+			if (yielded) return;
 		}
+		await dbRun(
+			db
+				.prepare(
+					"INSERT INTO server_config(key,value) VALUES('gc_last_operation',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+				)
+				.bind(
+					JSON.stringify({
+						...gcOperation(job),
+						state: 'complete',
+						completedAt: new Date().toISOString(),
+						phase: 'Complete'
+					})
+				)
+		);
 		await dbRun(db.prepare(`DELETE FROM server_config WHERE key='${GC_JOB_KEY}'`));
 	} catch (error) {
 		const deferred =
@@ -329,24 +492,75 @@ export async function continueScheduledGc(
 				: isGcResourceError(error)
 					? new GcDeferred(Date.now() + GC_WINDOW_MS + Math.random() * 5_000, 'resources')
 					: undefined;
-		if (job) job.nextAt = deferred?.until ?? Date.now() + 60_000;
-		console.warn(
+		const resumeAt = deferred?.until ?? Date.now() + 60_000;
+		if (job) job.nextAt = resumeAt;
+		const log = deferred?.reason === 'budget' ? console.log : console.warn;
+		log(
 			JSON.stringify({
 				event: 'nimbus.gc.deferred',
+				stage: job ? 'phase' : 'bootstrap',
+				start,
 				phase: job?.phase,
-				resumeAt: job?.nextAt,
+				resumeAt,
 				reason: deferred?.reason ?? 'error',
+				budgets: deferred?.reason === 'budget' ? deferred.budgets : undefined,
 				error: String(error),
 				...pacer.totals
 			})
 		);
+		// No checkpoint was acquired or changed. A later cron retries from
+		// durable state; do not add cleanup writes while D1 is unavailable.
+		if (!lock) return;
 		// Let the resource window clear before checkpoint/lock cleanup writes.
 		// If canceled here, the last checkpoint and deletion receipts replay safely.
 		if (deferred?.reason === 'resources')
 			await new Promise((resolve) => setTimeout(resolve, Math.max(0, deferred.until - Date.now())));
+		if (job && deferred?.reason === 'resources' && (job.phase === 6 || job.phase === 7)) {
+			const failed = job.phase === 6 ? job.brokenWork?.pending : undefined;
+			if (failed?.queue.length && job.brokenCacheId !== undefined) {
+				const [hash] = failed.queue[0];
+				// Fairness cursor only: no mutation is authorized by this failure.
+				// A large reference must not starve every later group each night.
+				await dbRun(
+					db
+						.prepare(
+							'UPDATE broken_purge_state SET purge_after_hash=?2 WHERE cache_id=?1 AND policy_days=?3 AND upstream_config=?4'
+						)
+						.bind(job.brokenCacheId, hash, failed.days, failed.config),
+					{ attempts: 1 }
+				);
+				failed.queue.shift();
+				failed.plans++;
+				failed.stats.automatic_purge_deferred++;
+			}
+
+			job.advisoryFailures = (job.advisoryFailures ?? 0) + 1;
+			if (job.advisoryFailures >= 3) {
+				console.warn(
+					JSON.stringify({
+						event: 'nimbus.gc.advisory_deferred',
+						phase: job.phase,
+						failures: job.advisoryFailures
+					})
+				);
+				if (job.phase === 6 && job.brokenWork?.pending) {
+					Object.assign(job.stats, job.brokenWork.pending.stats);
+					job.stats.automatic_purge_deferred += job.brokenWork.pending.queue.length;
+				}
+				job.stats.advisory_phases_deferred = (job.stats.advisory_phases_deferred ?? 0) + 1;
+				if (job.phase === 7) {
+					const prior = await readGcLastRun(db).catch(() => null);
+					job.integrity = prior?.integrity ? { ...prior.integrity, deferred: true } : null;
+					job.stats.incomplete_closure_objects = job.integrity?.incompleteObjects ?? 0;
+				}
+				job.phase++;
+				job.advisoryFailures = 0;
+				job.cacheAfter = 0;
+			}
+		}
 		if (job) await save().catch((e) => console.warn('gc: checkpoint pending', e));
 	} finally {
-		await releaseGcLock(db, lock);
+		if (lock) await releaseGcLock(db, lock);
 	}
 }
 
@@ -359,7 +573,7 @@ function gcPhases(
 	yieldRefs = () => false,
 	cacheDone: (id: number) => Promise<void> = async () => {},
 	rootDone: (id: number) => Promise<void> = async () => {},
-	checkpoint: () => Promise<void> = async () => {}
+	checkpoint: (force?: boolean) => Promise<void> = async () => {}
 ): GcPhase[] {
 	const db = env.ATTIC_DB,
 		stats = progress.stats,
@@ -377,14 +591,28 @@ function gcPhases(
 		['detached', () => detachedPass(db, stats, dry, purgeTags, progress.cacheAfter, cacheDone)],
 		['retention', () => retentionPass(db, stats, dry, purgeTags, progress.cacheAfter, cacheDone)],
 		['global', () => gcWorkUnit(db, () => globalSizePass(db, stats, dry, purgeTags))],
-		write('broken', async () => {
-			if (opts.automaticBrokenPurge) Object.assign(stats, await runBrokenClosureGc(env, opts.ctx));
-		}),
+		[
+			'broken',
+			async () => {
+				if (!dry && opts.automaticBrokenPurge)
+					Object.assign(
+						stats,
+						await runBrokenClosureGc(env, opts.ctx, {
+							cacheId: progress.brokenCacheId,
+							progress: (progress.brokenWork ??= {}),
+							checkpoint: async (id, force) => {
+								progress.brokenCacheId = id;
+								await checkpoint(force);
+							}
+						})
+					);
+			}
+		],
 		[
 			'integrity',
 			async () => {
 				if (opts.integrityReport ?? true)
-					progress.integrity = await gcWorkUnit(db, () => closureIntegrityReport(db, stats));
+					progress.integrity = await closureIntegrityReport(db, stats, progress, checkpoint);
 			}
 		],
 		[
@@ -402,17 +630,45 @@ function gcPhases(
 			await pruneRevokedTokens(db).catch((e) =>
 				console.warn('gc: revoked_token cleanup failed', e)
 			);
+			// Reconcile user.has_pushed for pre-migration pushers or any dropped
+			// background flag update; skip scanning object when every user is
+			// already marked, and materialize distinct creators once (not correlated).
+			const hasUnpushedUser = await db
+				.prepare('SELECT 1 FROM user WHERE has_pushed = 0 LIMIT 1')
+				.first()
+				.catch(() => null);
+			if (hasUnpushedUser) {
+				await db
+					.prepare(
+						'UPDATE user SET has_pushed = 1 WHERE has_pushed = 0 ' +
+							'AND id IN (SELECT DISTINCT created_by FROM object WHERE created_by IS NOT NULL)'
+					)
+					.run()
+					.catch(() => {});
+			}
 		}),
-		write('upstream-prune', () => pruneUpstreamChecks(db)),
+		[
+			'upstream-prune',
+			async () => {
+				if (!dry) await pruneUpstreamChecks(db, progress, checkpoint);
+			}
+		],
 		[
 			'root-stats',
 			async () => {
 				if (!dry) await refreshAllGcRootStats(db, progress.rootAfter ?? 0, rootDone);
 			}
 		],
-		write('ingest', () =>
-			refreshIngestRollup(db).catch((e) => console.warn('gc: ingest rollup failed', e))
-		),
+		[
+			'ingest',
+			async () => {
+				if (dry) return;
+				await backfillNarFileSizes(db, progress, checkpoint);
+				await gcWorkUnit(db, () =>
+					refreshIngestRollup(db).catch((e) => console.warn('gc: ingest rollup failed', e))
+				);
+			}
+		],
 		write('purges', async () => {
 			if (purgeTags) await purgeNarinfoTags(opts.ctx, purgeTags, stats);
 			stats.purge_receipts_pending = (await replayPathPurges(env, opts.ctx)).pending;
@@ -590,7 +846,38 @@ export async function syncObjectRefs(
 
 	let batchSize = REF_SYNC_BATCH;
 	for (let start = bounds.watermark; start < bounds.max_id;) {
-		const end = Math.min(start + batchSize, bounds.max_id);
+		// Keyset LIMIT skips arbitrarily wide deleted-ID gaps in one query
+		// instead of iterating empty id ranges.
+		const { results: window } = await db
+			.prepare(
+				'SELECT id, json_array_length(refs) AS refs FROM object ' +
+					'WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT ?3'
+			)
+			.bind(start, bounds.max_id, batchSize)
+			.all<{ id: number; refs: number }>();
+		if (window.length === 0) {
+			await db
+				.prepare(
+					`INSERT INTO server_config (key, value) VALUES ('${REF_SYNC_WATERMARK_KEY}', ?1) ` +
+						'ON CONFLICT (key) DO UPDATE SET value = excluded.value ' +
+						'WHERE CAST(excluded.value AS INTEGER) > CAST(server_config.value AS INTEGER)'
+				)
+				.bind(String(bounds.max_id))
+				.run();
+			break;
+		}
+		let refs = 0;
+		let last = start;
+		let capped = false;
+		for (const object of window) {
+			if (last > start && refs + object.refs > REF_SYNC_MAX_REFS) {
+				capped = true;
+				break;
+			}
+			refs += object.refs;
+			last = object.id;
+		}
+		const end = !capped && window.length < batchSize ? bounds.max_id : last;
 		const results = await db.batch([
 			db
 				.prepare(
@@ -690,15 +977,27 @@ const UNREACHABLE_SQL =
  * non-detached object nor from a gc_root closure. These are the rows the
  * removal actually deletes — everything else detached is still someone's
  * dependency and keeps serving until its last referrer goes.
+ *
+ * Seeded from idx_object_detached_cache rather than walking the entire live
+ * graph: a detached object is kept iff it is a gc_root, has any direct
+ * non-detached parent (O(1) EXISTS via idx_object_ref_child), or is reachable
+ * through detached edges from one.
  */
 const REAP_DETACHED_SQL =
 	'WITH RECURSIVE keep(id) AS (' +
-	'  SELECT id FROM object' +
-	'   WHERE cache_id = ?1 AND (' +
-	'     detached_at IS NULL' +
-	'     OR store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'  SELECT o.id FROM object o' +
+	'   WHERE o.cache_id = ?1 AND o.detached_at IS NOT NULL AND (' +
+	'     o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'     OR EXISTS (' +
+	'       SELECT 1 FROM object_ref r JOIN object p ON p.id = r.object_id' +
+	'        WHERE r.child_id = o.id AND p.detached_at IS NULL' +
+	'     )' +
 	'   )' +
-	closureStep('keep') +
+	'  UNION' +
+	'  SELECT r.child_id FROM keep k' +
+	'    JOIN object_ref r ON r.object_id = k.id' +
+	'    JOIN object c ON c.id = r.child_id' +
+	'   WHERE r.child_id IS NOT NULL AND c.detached_at IS NOT NULL' +
 	') ' +
 	DOOMED_COLUMNS +
 	' WHERE o.cache_id = ?1 AND o.detached_at IS NOT NULL' +
@@ -711,17 +1010,43 @@ const REAP_DETACHED_SQL =
  * objects don't anchor here either (same rule as UNREACHABLE_SQL): a
  * removed-but-not-yet-reaped straggler must not protect closure members
  * from size eviction.
+ *
+ * Scoped to `target` instead of walking every live object in the cache:
+ * `target` is closed under outgoing edges, so an external referrer keeps a
+ * target member iff it is live (`detached_at IS NULL`) or in `live_detached`
+ * (a detached external object itself kept by a live object or gc_root, read
+ * from idx_object_detached_cache).
  */
 const EXCLUSIVE_CLOSURE_SQL =
 	'WITH RECURSIVE target(id) AS (' +
 	'  SELECT id FROM object WHERE cache_id = ?1 AND store_path_hash = ?2' +
 	closureStep('target') +
-	'), keep(id) AS (' +
+	'), live_detached(id) AS (' +
 	'  SELECT o.id FROM object o' +
-	'   WHERE o.cache_id = ?1 AND (' +
-	'     (o.id NOT IN (SELECT id FROM target) AND o.detached_at IS NULL)' +
-	'     OR o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
-	'   )' +
+	'   WHERE o.cache_id = ?1 AND o.detached_at IS NOT NULL' +
+	'     AND o.id NOT IN (SELECT id FROM target)' +
+	'     AND (' +
+	'       o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'       OR EXISTS (' +
+	'         SELECT 1 FROM object_ref r JOIN object p ON p.id = r.object_id' +
+	'          WHERE r.child_id = o.id AND p.detached_at IS NULL' +
+	'       )' +
+	'     )' +
+	'  UNION' +
+	'  SELECT r.child_id FROM live_detached k' +
+	'    JOIN object_ref r ON r.object_id = k.id' +
+	'    JOIN object c ON c.id = r.child_id' +
+	'   WHERE r.child_id IS NOT NULL AND c.detached_at IS NOT NULL' +
+	'     AND c.id NOT IN (SELECT id FROM target)' +
+	'), keep(id) AS (' +
+	'  SELECT o.id FROM target t CROSS JOIN object o ON o.id = t.id' +
+	'   WHERE o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'      OR EXISTS (' +
+	'        SELECT 1 FROM object_ref r JOIN object p ON p.id = r.object_id' +
+	'         WHERE r.child_id = o.id' +
+	'           AND r.object_id NOT IN (SELECT id FROM target)' +
+	'           AND (p.detached_at IS NULL OR p.id IN (SELECT id FROM live_detached))' +
+	'      )' +
 	closureStep('keep') +
 	') ' +
 	DOOMED_COLUMNS +
@@ -751,28 +1076,25 @@ const OLDEST_TOP_LEVEL_SQL =
 
 /** Deduplicated NAR bytes attributed to a cache (distinct nars, summed). */
 const CACHE_SIZE_SQL =
-	'SELECT COALESCE(SUM(sz.bytes), 0) AS n ' +
+	`SELECT COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0) AS n ` +
 	'FROM (SELECT DISTINCT nar_id FROM object WHERE cache_id = ?1) o ' +
-	'JOIN (SELECT cr.nar_id, SUM(ch.file_size) AS bytes FROM chunkref cr ' +
-	'JOIN chunk ch ON ch.id = cr.chunk_id GROUP BY cr.nar_id) sz ON sz.nar_id = o.nar_id';
+	'JOIN nar n ON n.id = o.nar_id';
 
 const cacheSizesMemo = new AsyncMemo<Map<number, number>>(5 * 60_000, 1, 10_000);
 
 /**
  * Deduplicated NAR bytes per cache, CACHE_SIZE_SQL's accounting for every
  * cache at once: a NAR shared by several paths in one cache counts once;
- * caches sharing content each count it. The walk touches every object's
- * chunks (590 ms, 243k rows on prod), so /caches and the dashboard's budget
- * warnings share one result for five minutes.
+ * caches sharing content each count it. Reads denormalized nar.file_size
+ * directly, with a fallback subquery for any unbackfilled row.
  */
 export function cacheSizes(db: D1): Promise<Map<number, number>> {
 	return cacheSizesMemo.get('all', async () => {
 		const { results } = await db
 			.prepare(
-				`SELECT o.cache_id, SUM(ch.file_size) AS bytes
+				`SELECT o.cache_id, COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0) AS bytes
 				 FROM (SELECT DISTINCT cache_id, nar_id FROM object) o
-				 JOIN chunkref cr ON cr.nar_id = o.nar_id
-				 JOIN chunk ch ON ch.id = cr.chunk_id
+				 JOIN nar n ON n.id = o.nar_id
 				 GROUP BY o.cache_id`
 			)
 			.all<{ cache_id: number; bytes: number }>();
@@ -814,6 +1136,82 @@ export async function rootsProtecting(
 		.bind(cacheId, objectId)
 		.all<ProtectingRoot>();
 	return results;
+}
+
+/**
+ * Combined ancestor inspection for the path detail page: walks up
+ * `object_ref.child_id` ONCE to collect both any protecting gc_roots and
+ * whether a qualifying live/fresh ancestor exists (avoiding two identical
+ * recursive CTE traversals).
+ */
+export async function inspectPathAncestors(
+	db: D1,
+	cacheId: number,
+	objectId: number,
+	opts: { checkPins: boolean; checkAncestor: boolean; ancestorCutoffIso: string | null }
+): Promise<{ roots: ProtectingRoot[]; hasQualifyingAncestor: boolean }> {
+	if (!opts.checkPins && !opts.checkAncestor) {
+		return { roots: [], hasQualifyingAncestor: false };
+	}
+	const { results } = await db
+		.prepare(
+			`WITH RECURSIVE anc(id) AS (
+			   SELECT ?2
+			   UNION
+			   SELECT r.object_id FROM anc a JOIN object_ref r ON r.child_id = a.id
+			 )
+			 SELECT 'root' AS kind, o.store_path_hash AS hash, o.store_path, pn.name AS pin_name
+			 FROM anc
+			 JOIN object o ON o.id = anc.id AND o.cache_id = ?1
+			 JOIN gc_root g ON g.cache_id = ?1 AND g.store_path_hash = o.store_path_hash
+			 LEFT JOIN pin pn ON pn.id = g.pin_id
+			 WHERE ?3 = 1
+			 UNION ALL
+			 SELECT 'anc' AS kind, '' AS hash, '' AS store_path, NULL AS pin_name
+			 WHERE ?4 = 1 AND EXISTS (
+			   SELECT 1 FROM object o
+			    WHERE o.id IN (SELECT id FROM anc) AND o.id <> ?2
+			      AND o.detached_at IS NULL
+			      AND (?5 IS NULL OR COALESCE(o.last_accessed_at, o.created_at) >= ?5)
+			 )`
+		)
+		.bind(
+			cacheId,
+			objectId,
+			opts.checkPins ? 1 : 0,
+			opts.checkAncestor ? 1 : 0,
+			opts.ancestorCutoffIso
+		)
+		.all<{ kind: string; hash: string; store_path: string; pin_name: string | null }>();
+
+	const roots: ProtectingRoot[] = [];
+	const seen = new Set<string>();
+	let hasQualifyingAncestor = false;
+	for (const row of results) {
+		if (row.kind === 'anc') {
+			hasQualifyingAncestor = true;
+		} else {
+			const key = `${row.hash}\0${row.store_path}\0${row.pin_name ?? ''}`;
+			if (!seen.has(key)) {
+				seen.add(key);
+				roots.push({ hash: row.hash, store_path: row.store_path, pin_name: row.pin_name });
+			}
+		}
+	}
+	return { roots, hasQualifyingAncestor };
+}
+
+/** Whether `syncObjectRefs` has unprocessed objects past its watermark. */
+export async function hasUnsyncedObjectRefs(db: D1): Promise<boolean> {
+	const bounds = await db
+		.prepare(
+			'SELECT COALESCE(' +
+				`(SELECT CAST(value AS INTEGER) FROM server_config WHERE key = '${REF_SYNC_WATERMARK_KEY}'), ` +
+				'(SELECT COALESCE(MAX(object_id), 0) FROM object_ref)) AS watermark, ' +
+				'COALESCE((SELECT MAX(id) FROM object), 0) AS max_id'
+		)
+		.first<{ watermark: number; max_id: number }>();
+	return !!bounds && bounds.watermark < bounds.max_id;
 }
 
 interface DoomedRow {
@@ -895,7 +1293,9 @@ async function retentionPass(
 function gcGraphWork<T>(db: D1, work: () => Promise<T>): Promise<T> {
 	return gcWorkUnit(db, async () => {
 		await syncObjectRefs(db, undefined, () => {
-			gcCheckDeadline(db);
+			// Each window has committed its watermark; yielding here is safe
+			// because no deletion victims have been selected yet.
+			gcCheckpoint(db);
 			return false;
 		});
 		gcCheckDeadline(db);
@@ -912,6 +1312,17 @@ async function reapUnreachable(
 	dryRun: boolean,
 	purgeTags: string[] | undefined
 ): Promise<number> {
+	// Skip the full-cache recursive closure CTE when no object in the cache
+	// is expired or detached.
+	const hasCandidate = await db
+		.prepare(
+			'SELECT 1 FROM object WHERE cache_id = ?1 ' +
+				'AND (detached_at IS NOT NULL OR COALESCE(last_accessed_at, created_at) < ?2) LIMIT 1'
+		)
+		.bind(cacheId, cutoff)
+		.first();
+	if (!hasCandidate) return 0;
+
 	let reaped = 0;
 	let afterId = 0;
 	for (;;) {
@@ -1025,21 +1436,16 @@ function sizeBudget(measure: () => Promise<number>, limit: number) {
 
 /** Deduplicated bytes of the NARs behind these (still present) objects. */
 async function narBytesOf(db: D1, objectIds: number[]): Promise<number> {
-	let total = 0;
-	for (let i = 0; i < objectIds.length; i += PARAM_BATCH) {
-		const batch = objectIds.slice(i, i + PARAM_BATCH);
-		const placeholders = batch.map((_, j) => `?${j + 1}`).join(', ');
-		const row = await db
-			.prepare(
-				'SELECT COALESCE(SUM(ch.file_size), 0) AS n ' +
-					`FROM (SELECT DISTINCT nar_id FROM object WHERE id IN (${placeholders})) o ` +
-					'JOIN chunkref cr ON cr.nar_id = o.nar_id JOIN chunk ch ON ch.id = cr.chunk_id'
-			)
-			.bind(...batch)
-			.first<{ n: number }>();
-		total += row?.n ?? 0;
-	}
-	return total;
+	if (objectIds.length === 0) return 0;
+	const row = await db
+		.prepare(
+			`SELECT COALESCE(SUM(${NAR_FILE_SIZE_EXPR}), 0) AS n ` +
+				'FROM (SELECT DISTINCT nar_id FROM object WHERE id IN (SELECT value FROM json_each(?1))) o ' +
+				'JOIN nar n ON n.id = o.nar_id'
+		)
+		.bind(JSON.stringify(objectIds))
+		.first<{ n: number }>();
+	return row?.n ?? 0;
 }
 
 /** Clear incoming edges, delete metadata and journal invalidations atomically.
@@ -1192,9 +1598,8 @@ const CLOSURE_STATS_SQL =
 	closureStep('cl') +
 	') ' +
 	'SELECT (SELECT COUNT(*) FROM cl) AS objects, ' +
-	'COALESCE((SELECT SUM(ch.file_size) FROM chunk ch ' +
-	'JOIN chunkref cr ON cr.chunk_id = ch.id ' +
-	'WHERE cr.nar_id IN (SELECT DISTINCT o.nar_id FROM object o ' +
+	`COALESCE((SELECT SUM(${NAR_FILE_SIZE_EXPR}) FROM nar n ` +
+	'WHERE n.id IN (SELECT DISTINCT o.nar_id FROM object o ' +
 	'WHERE o.id IN (SELECT id FROM cl))), 0) AS bytes';
 
 /** Compute and persist one root's closure stats; returns them. */
@@ -1216,6 +1621,47 @@ async function refreshGcRootStats(
 		.bind(stats.objects, stats.bytes, new Date().toISOString(), cacheId, hash)
 		.run();
 	return stats;
+}
+
+const NAR_SIZE_BACKFILL_BATCH = 200;
+
+/**
+ * Incrementally backfill denormalized `nar.file_size` for pre-migration rows
+ * under GcPacer, avoiding an unbounded deploy-time migration lock. Once all
+ * legacy valid NARs are populated, this exits after one empty scan.
+ */
+async function backfillNarFileSizes(
+	db: D1,
+	progress: GcProgress,
+	checkpoint: () => Promise<void>
+): Promise<void> {
+	let after = progress.narSizeAfter ?? 0;
+	for (;;) {
+		const lastId = await gcWorkUnit(db, async () => {
+			const { results: ids } = await db
+				.prepare(
+					"SELECT id FROM nar WHERE id > ?1 AND state = 'V' AND file_size IS NULL ORDER BY id LIMIT ?2"
+				)
+				.bind(after, NAR_SIZE_BACKFILL_BATCH)
+				.all<{ id: number }>();
+			if (ids.length === 0) return null;
+			await db
+				.prepare(
+					`UPDATE nar SET file_size = ${NAR_FILE_SIZE_SUBQUERY} ` +
+						'WHERE id IN (SELECT value FROM json_each(?1)) AND file_size IS NULL'
+				)
+				.bind(JSON.stringify(ids.map((r) => r.id)))
+				.run();
+			return ids.length < NAR_SIZE_BACKFILL_BATCH ? -1 : ids[ids.length - 1].id;
+		});
+		if (lastId === null || lastId === -1) {
+			progress.narSizeAfter = 0;
+			return;
+		}
+		after = lastId;
+		progress.narSizeAfter = after;
+		await checkpoint();
+	}
 }
 
 /** Keyset cursor survives budget/deadline yields. Finish the read/update pair
@@ -1257,8 +1703,9 @@ async function refreshAllGcRootStats(
  */
 export async function listGcRoots(env: Env, cacheId: number): Promise<GcRootInfo[]> {
 	const db = env.ATTIC_DB;
+	const read = readSession(db);
 	const roots = (
-		await db
+		await read
 			.prepare(
 				'SELECT g.store_path_hash, g.note, g.created_at, g.closure_objects, g.closure_bytes, ' +
 					'g.stats_at, p.name AS pin_name, p.keep_revisions ' +
@@ -1278,11 +1725,33 @@ export async function listGcRoots(env: Env, cacheId: number): Promise<GcRootInfo
 			}>()
 	).results;
 
+	// For empty-closure roots that already have stats_at, check in one batched
+	// replica query whether their store_path_hash actually landed in `object`
+	// before triggering a primary write + recursive CTE recomputation.
+	const emptyHashes = [
+		...new Set(
+			roots
+				.filter((r) => r.stats_at != null && (r.closure_objects ?? 0) === 0)
+				.map((r) => r.store_path_hash)
+		)
+	];
+	const nowPresent = new Set<string>();
+	if (emptyHashes.length > 0) {
+		const { results } = await read
+			.prepare(
+				'SELECT store_path_hash FROM object WHERE cache_id = ?1 ' +
+					'AND store_path_hash IN (SELECT value FROM json_each(?2))'
+			)
+			.bind(cacheId, JSON.stringify(emptyHashes))
+			.all<{ store_path_hash: string }>();
+		for (const row of results) nowPresent.add(row.store_path_hash);
+	}
+
 	return Promise.all(
 		roots.map(async (root) => {
 			let objects = root.closure_objects ?? 0;
 			let bytes = root.closure_bytes ?? 0;
-			if (root.stats_at == null || objects === 0) {
+			if (root.stats_at == null || (objects === 0 && nowPresent.has(root.store_path_hash))) {
 				({ objects, bytes } = await refreshGcRootStats(db, cacheId, root.store_path_hash));
 			}
 			return {
@@ -1346,20 +1815,46 @@ export async function listPins(env: Env, cacheId: number): Promise<PinInfo[]> {
 	return [...pins.values()];
 }
 
-/** The full closure of one store path within a cache (ids only). */
-const CLOSURE_IDS_SQL =
+/** The full union closure of one or more store paths within a cache (ids only). */
+const CLOSURES_IDS_SQL =
 	'WITH RECURSIVE cl(id) AS (' +
-	'  SELECT id FROM object WHERE cache_id = ?1 AND store_path_hash = ?2' +
+	'  SELECT id FROM object WHERE cache_id = ?1 AND store_path_hash IN (SELECT value FROM json_each(?2))' +
 	closureStep('cl') +
 	') SELECT id FROM cl';
 
 /**
- * Remove a store path: mark its closure detached, then immediately reap
- * whatever nothing live can still reach (with an edge purge). Removal never
- * breaks another path's closure — detached-but-referenced objects keep
+ * Remove one or more store paths: mark their closures detached, then immediately
+ * reap whatever nothing live can still reach (with one edge purge). Removal
+ * never breaks another path's closure — detached-but-referenced objects keep
  * serving and are reaped by later GC runs once their last referrer goes.
  * Pinned paths are left alone (unpin first). Returns detached/reaped counts.
  */
+export async function detachClosures(
+	env: Env,
+	ctx: ExecutionContext | undefined,
+	cacheId: number,
+	cacheName: string,
+	hashes: string[]
+): Promise<{ detached: number; reaped: number }> {
+	if (hashes.length === 0) return { detached: 0, reaped: 0 };
+	const db = env.ATTIC_DB;
+	// Closure CTEs only see edges the ref-sync pass has processed; sync once
+	// so recently pushed objects are linked (watermark makes this cheap).
+	await syncObjectRefs(db);
+	const marked = await db
+		.prepare(
+			`UPDATE object SET detached_at = ?3 WHERE id IN (${CLOSURES_IDS_SQL}) ` +
+				'AND detached_at IS NULL ' +
+				'AND store_path_hash NOT IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)'
+		)
+		.bind(cacheId, JSON.stringify(hashes), new Date().toISOString())
+		.run();
+
+	const result = await reapDetachedForCache(db, cacheId, cacheName);
+	await purgeTagsBestEffort(ctx, result.tags);
+	return { detached: marked.meta.changes ?? 0, reaped: result.count };
+}
+
 export async function detachClosure(
 	env: Env,
 	ctx: ExecutionContext | undefined,
@@ -1367,22 +1862,7 @@ export async function detachClosure(
 	cacheName: string,
 	hash: string
 ): Promise<{ detached: number; reaped: number }> {
-	const db = env.ATTIC_DB;
-	// Closure CTEs only see edges the ref-sync pass has processed; sync first
-	// so recently pushed objects are linked (watermark makes this cheap).
-	await syncObjectRefs(db);
-	const marked = await db
-		.prepare(
-			`UPDATE object SET detached_at = ?3 WHERE id IN (${CLOSURE_IDS_SQL}) ` +
-				'AND detached_at IS NULL ' +
-				'AND store_path_hash NOT IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)'
-		)
-		.bind(cacheId, hash, new Date().toISOString())
-		.run();
-
-	const result = await reapDetachedForCache(db, cacheId, cacheName);
-	await purgeTagsBestEffort(ctx, result.tags);
-	return { detached: marked.meta.changes ?? 0, reaped: result.count };
+	return detachClosures(env, ctx, cacheId, cacheName, [hash]);
 }
 
 /**
@@ -1470,56 +1950,75 @@ async function prunePinRevisions(db: D1, stats: GcStats): Promise<void> {
 	}
 }
 
-/** The incomplete-closure predicate shared by the probe, count, and example
- * queries. ?1 is the freshness cutoff: refs of objects pushed after it are
- * ignored — a push in flight when GC fires uploads parents before their
- * references, and a half-uploaded closure is not a gap. Genuine gaps persist
- * into later runs. */
-const INCOMPLETE_CLOSURE_WHERE =
-	'FROM object_ref r ' +
-	'JOIN object o ON o.id = r.object_id ' +
-	'WHERE r.child_id IS NULL AND o.detached_at IS NULL ' +
-	'AND o.created_at < ?1 ' +
-	'AND NOT EXISTS (SELECT 1 FROM upstream_check uc ' +
-	`WHERE uc.store_path_hash = r.ref_hash AND uc.present <> ${VERDICT_ABSENT})`;
-
-/** Uncovered refs (re)classified per run — sized to one filterUpstreamPaths
- * probe budget, so a large backlog converges over a few runs without eating
- * the invocation's subrequest budget. */
+/** A rotating bounded scan keeps both already-broken and unseen hashes fair.
+ * Probe results are advisory; uncertainty never authorizes deletion. */
 const INTEGRITY_PROBE_LIMIT = 250;
+const INTEGRITY_PROBE_CURSOR = 'gc_integrity_probe_after';
 
-/**
- * Read-repair for the integrity report: run still-uncovered dangling refs
- * through filterUpstreamPaths, which probes each upstream lacking a fresh
- * verdict for a ref and records the results. Without this the report never
- * converges — it only reads cached verdicts, and nothing on the serve or
- * push path asks upstreams about references of already-pushed objects, so
- * upstream-covered refs would be flagged forever (and re-flagged whenever
- * their verdicts are pruned). Selection shares the report's own predicate,
- * least-recently-checked refs first, so never-probed refs lead and a
- * genuinely-broken backlog cannot starve the window; refs whose absent
- * verdicts are still fresh cost only the cached-verdict read.
- */
-async function probeUncoveredRefs(db: D1, stats: GcStats, cutoff: string): Promise<void> {
-	const { results } = await db
-		.prepare(
-			`SELECT r.ref_hash AS h ${INCOMPLETE_CLOSURE_WHERE} ` +
-				'GROUP BY r.ref_hash ' +
-				'ORDER BY (SELECT MAX(uc2.checked_at) FROM upstream_check uc2 ' +
-				'WHERE uc2.store_path_hash = r.ref_hash) ' +
-				`LIMIT ${INTEGRITY_PROBE_LIMIT}`
-		)
-		.bind(cutoff)
-		.all<{ h: string }>();
-	if (results.length === 0) return;
+async function probeUncoveredRefs(
+	db: D1,
+	stats: GcStats,
+	work: NonNullable<GcProgress['integrityWork']>,
+	checkpoint: () => Promise<void>
+): Promise<void> {
 	const upstreams = await allLiveUpstreams(db);
-	if (upstreams.length === 0) return;
-	const { deferred } = await filterUpstreamPaths(
-		db,
-		upstreams,
-		results.map((r) => r.h)
-	);
-	stats.integrity_refs_probed = results.length - deferred.length;
+	if (!upstreams.length) {
+		work.probed = true;
+		await checkpoint();
+		return;
+	}
+	if (work.probeAfter === undefined) {
+		const row = await db
+			.prepare('SELECT value FROM server_config WHERE key=?1')
+			.bind(INTEGRITY_PROBE_CURSOR)
+			.first<{ value: string }>();
+		work.probeAfter = row?.value ?? '';
+	}
+	while (!work.probed) {
+		await gcWorkUnit(db, async () => {
+			const window = await referenceWindow(db, work.probeAfter);
+			const remaining = INTEGRITY_PROBE_LIMIT - (work.probeCount ?? 0);
+			const { results } = window.end
+				? await db
+						.prepare(
+							`
+    WITH candidates(ref_hash) AS (
+      SELECT CAST(value AS TEXT) FROM json_each(?1) j
+      WHERE NOT EXISTS (SELECT 1 FROM upstream_check uc WHERE uc.store_path_hash=j.value AND uc.present <> ${VERDICT_ABSENT})
+    )
+    SELECT r.ref_hash AS h FROM candidates r
+    WHERE EXISTS (
+      SELECT 1 FROM object_ref e INDEXED BY idx_object_ref_ref_hash
+      CROSS JOIN object o ON o.id=e.object_id
+      WHERE e.ref_hash=r.ref_hash AND e.child_id IS NULL
+        AND o.detached_at IS NULL AND o.created_at < ?2
+    )
+    LIMIT ?3
+   `
+						)
+						.bind(JSON.stringify(window.hashes), work.cutoff, remaining + 1)
+						.all<{ h: string }>()
+				: { results: [] };
+			const hashes = results.slice(0, remaining).map((r) => r.h);
+			if (hashes.length) {
+				const { deferred } = await filterUpstreamPaths(db, upstreams, hashes);
+				stats.integrity_refs_probed += hashes.length - deferred.length;
+			}
+			work.probeCount = (work.probeCount ?? 0) + hashes.length;
+			work.probeAfter =
+				results.length > remaining ? hashes.at(-1)! : window.more ? window.end! : '';
+			work.probed = work.probeCount >= INTEGRITY_PROBE_LIMIT || !work.probeAfter;
+			if (work.probed)
+				await dbRun(
+					db
+						.prepare(
+							'INSERT INTO server_config(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+						)
+						.bind(INTEGRITY_PROBE_CURSOR, work.probeAfter)
+				);
+		});
+		await checkpoint();
+	}
 }
 
 /**
@@ -1529,38 +2028,63 @@ async function probeUncoveredRefs(db: D1, stats: GcStats, cutoff: string): Promi
  * substitute; the count surfaces in GC stats, the log, and the persisted
  * last-run summary — it does not block serving. Returns null on failure.
  */
-async function closureIntegrityReport(db: D1, stats: GcStats): Promise<GcIntegritySummary | null> {
+async function closureIntegrityReport(
+	db: D1,
+	stats: GcStats,
+	progress: GcProgress,
+	checkpoint: () => Promise<void>
+): Promise<GcIntegritySummary | null> {
 	try {
-		const cutoff = new Date(Date.now() - INTEGRITY_PUSH_GRACE_MS).toISOString();
+		const work = (progress.integrityWork ??= {
+			cutoff: new Date(Date.now() - INTEGRITY_PUSH_GRACE_MS).toISOString(),
+			probed: false,
+			after: 0,
+			count: 0,
+			examples: []
+		});
 		// Swallowed separately from the outer catch: a failed probe must not
 		// null the report, which still counts fine from cached verdicts. Runs
 		// on dry runs too — verdict rows are the same probe cache any
 		// read-path request fills, not GC state.
-		await probeUncoveredRefs(db, stats, cutoff).catch((e) =>
-			console.warn(`gc: integrity ref probe failed: ${e}`)
-		);
-		const row = await db
-			.prepare(`SELECT COUNT(DISTINCT r.object_id) AS n ${INCOMPLETE_CLOSURE_WHERE}`)
-			.bind(cutoff)
-			.first<{ n: number }>();
-		stats.incomplete_closure_objects = row?.n ?? 0;
-		let examples: string[] = [];
-		if (stats.incomplete_closure_objects > 0) {
-			console.warn(
-				`gc: ${stats.incomplete_closure_objects} objects have references neither local nor upstream-covered`
-			);
-			examples = (
-				await db
+		if (!work.probed)
+			await probeUncoveredRefs(db, stats, work, checkpoint).catch((e) => {
+				if (e instanceof GcDeferred) throw e;
+				console.warn(`gc: integrity ref probe failed: ${e}`);
+				work.probed = true;
+			});
+		// Drive bounded pages by the object PK. EXISTS counts each parent once
+		// and stops at its first uncovered edge, without DISTINCT over the whole
+		// reference graph or a second graph scan just to collect examples.
+		while (true) {
+			const { results } = await gcWorkUnit(db, () =>
+				db
 					.prepare(
-						`SELECT DISTINCT o.store_path AS p ${INCOMPLETE_CLOSURE_WHERE} ` +
-							`ORDER BY o.store_path LIMIT ${INTEGRITY_EXAMPLE_LIMIT}`
+						`
+				SELECT o.id, o.store_path AS p,
+				 o.detached_at IS NULL AND o.created_at < ?2 AND EXISTS (
+				 SELECT 1 FROM object_ref r WHERE r.object_id=o.id AND r.child_id IS NULL
+				 AND NOT EXISTS (SELECT 1 FROM upstream_check uc
+				 WHERE uc.store_path_hash=r.ref_hash AND uc.present <> ${VERDICT_ABSENT})) AS incomplete
+				 FROM object o WHERE o.id > ?1 ORDER BY o.id LIMIT 256
+			`
 					)
-					.bind(cutoff)
-					.all<{ p: string }>()
-			).results.map((r) => r.p);
+					.bind(work.after, work.cutoff)
+					.all<{ id: number; p: string; incomplete: number }>()
+			);
+			if (!results.length) break;
+			const missing = results.filter((r) => r.incomplete).map((r) => r.p);
+			work.count += missing.length;
+			work.examples = [...work.examples, ...missing].sort().slice(0, INTEGRITY_EXAMPLE_LIMIT);
+			work.after = results.at(-1)!.id;
+			await checkpoint();
 		}
-		return { incompleteObjects: stats.incomplete_closure_objects, examples };
+		stats.incomplete_closure_objects = work.count;
+		if (work.count > 0) {
+			console.warn(`gc: ${work.count} objects have references neither local nor upstream-covered`);
+		}
+		return { incompleteObjects: work.count, examples: work.examples };
 	} catch (e) {
+		if (e instanceof GcDeferred) throw e;
 		console.warn(`gc: closure integrity report failed: ${e}`);
 		return null;
 	}
@@ -1571,6 +2095,8 @@ async function reapAbandonedCaches(db: D1, stats: GcStats): Promise<void> {
 	const cutoff = new Date(Date.now() - ABANDONED_CACHE_GRACE_SECS * 1000).toISOString();
 	try {
 		const doomed = 'SELECT id FROM cache WHERE deleted_at IS NOT NULL AND deleted_at < ?1';
+		// Avoid scanning object/object_ref through empty DELETE subqueries.
+		if (!(await db.prepare(`${doomed} LIMIT 1`).bind(cutoff).first())) return;
 		const results = await db.batch(
 			[
 				`DELETE FROM object_ref WHERE object_id IN (SELECT id FROM object WHERE cache_id IN (${doomed}))`,
@@ -1646,13 +2172,10 @@ async function reapOrphans(
 				console.warn(`gc: failed to delete ${keys.length} R2 chunk objects: ${error}`);
 				return claimed;
 			}
-			for (let i = 0; i < claimed.length; i += PARAM_BATCH) {
-				if (i > 0) gcCheckDeadline(db);
-				const ids = claimed.slice(i, i + PARAM_BATCH).map((c) => c.id);
-				const placeholders = ids.map((_, j) => `?${j + 1}`).join(', ');
+			if (claimed.length) {
 				const result = await db
-					.prepare(`DELETE FROM chunk WHERE state='D' AND id IN (${placeholders})`)
-					.bind(...ids)
+					.prepare("DELETE FROM chunk WHERE state='D' AND id IN (SELECT value FROM json_each(?1))")
+					.bind(JSON.stringify(claimed.map((c) => c.id)))
 					.run();
 				stats.orphan_chunks_reaped += result.meta.changes ?? 0;
 			}
@@ -1665,27 +2188,118 @@ async function reapOrphans(
 	}
 }
 
-/** Bound the upstream_check cache: recheck absents daily, presents eventually.
- * Rows whose registry entry was deleted go immediately.
- *
- * A full scan by design — the alternative index bills more in writes than the
- * nightly scan costs in reads (schema/migrations/2026-07-27-index-cleanup.sql).
- * The two cutoffs stay in one statement because splitting them buys nothing
- * without that index. */
-export async function pruneUpstreamChecks(db: D1): Promise<void> {
-	const absentCutoff = new Date(Date.now() - UPSTREAM_ABSENT_TTL_SECS * 1000).toISOString();
-	const presentCutoff = new Date(Date.now() - UPSTREAM_PRESENT_TTL_SECS * 1000).toISOString();
-	await db
-		.batch([
-			db
+interface UpstreamCheckKey {
+	upstream_id: number;
+	store_path_hash: string;
+}
+interface UpstreamPruneProgress {
+	at: string;
+	through?: UpstreamCheckKey;
+	after?: UpstreamCheckKey;
+}
+const UPSTREAM_PRUNE_SCAN_ROWS = 256;
+// Bounded so each DELETE stays tiny under D1's write-amplification pacing
+// (~48 rows × 3 indexed writes = 144 rows written per batch).
+const UPSTREAM_PRUNE_DELETE_ROWS = Math.floor((PARAM_BATCH - 3) / 2);
+// Live expiry recheck evaluated atomically during DELETE so concurrent
+// refreshes or upstream TTL edits never lose a live verdict.
+const upstreamCheckExpired =
+	`(upstream_check.present = ${VERDICT_ABSENT} AND upstream_check.checked_at < ?1) ` +
+	`OR (upstream_check.present <> ${VERDICT_ABSENT} AND upstream_check.checked_at < ?2 ` +
+	'AND julianday(upstream_check.checked_at) < julianday(?3) - ' +
+	'(SELECT ttl FROM upstream WHERE id = upstream_check.upstream_id) / 86400.0) ' +
+	'OR NOT EXISTS (SELECT 1 FROM upstream WHERE id = upstream_check.upstream_id)';
+
+/** Scan the verdict table once in bounded primary-key windows. No expiry
+ * index: its hot-write cost exceeds the nightly scan saving. Fixed cutoffs
+ * and an upper key keep this run finite under concurrent pushes. Every
+ * DELETE rechecks expiry, so a verdict refreshed after selection survives.
+ * A lost deletion response may replay a window; deleting expired keys is
+ * idempotent, and the cursor advances only after a confirmed batch.
+ */
+export async function pruneUpstreamChecks(
+	db: D1,
+	progress: { upstreamPrune?: UpstreamPruneProgress } = {},
+	checkpoint: (force?: boolean) => Promise<void> = async () => {}
+): Promise<void> {
+	const work = (progress.upstreamPrune ??= { at: new Date().toISOString() });
+	if (!work.through) {
+		const last = await db
+			.prepare(
+				'SELECT upstream_id, store_path_hash FROM upstream_check ' +
+					'ORDER BY upstream_id DESC, store_path_hash DESC LIMIT 1'
+			)
+			.first<UpstreamCheckKey>();
+		if (!last) {
+			delete progress.upstreamPrune;
+			return;
+		}
+		work.through = last;
+		await checkpoint();
+	}
+	const at = new Date(work.at).getTime();
+	const absentCutoff = new Date(at - UPSTREAM_ABSENT_TTL_SECS * 1000).toISOString();
+	const presentFloor = new Date(at - UPSTREAM_PRESENT_TTL_SECS * 1000).toISOString();
+	const cutoffs = [absentCutoff, presentFloor, work.at];
+	while (true) {
+		const complete = await gcWorkUnit(db, async () => {
+			// Evaluate scan-side expiry in JS with precomputed ISO cutoffs to avoid
+			// per-row julianday() and correlated TTL subqueries across the whole table.
+			const upstreams = (
+				await db.prepare('SELECT id, ttl FROM upstream').all<{ id: number; ttl: number }>()
+			).results;
+			const cutoffByUpstream = new Map<number, string>();
+			for (const u of upstreams) {
+				cutoffByUpstream.set(u.id, new Date(at - u.ttl * 1000).toISOString());
+			}
+			const after = work.after;
+			const { results: rows } = await db
 				.prepare(
-					`DELETE FROM upstream_check WHERE (present = ${VERDICT_ABSENT} AND checked_at < ?1) ` +
-						`OR (present <> ${VERDICT_ABSENT} AND checked_at < ?2 ` +
-						'AND julianday(checked_at) < julianday(?3) - ' +
-						'(SELECT ttl FROM upstream WHERE id = upstream_id) / 86400.0)'
+					'SELECT upstream_id, store_path_hash, present, checked_at ' +
+						'FROM upstream_check WHERE (upstream_id, store_path_hash) <= (?1, ?2) ' +
+						(after ? 'AND (upstream_id, store_path_hash) > (?3, ?4) ' : '') +
+						`ORDER BY upstream_id, store_path_hash LIMIT ${UPSTREAM_PRUNE_SCAN_ROWS}`
 				)
-				.bind(absentCutoff, presentCutoff, new Date().toISOString()),
-			db.prepare('DELETE FROM upstream_check WHERE upstream_id NOT IN (SELECT id FROM upstream)')
-		])
-		.catch((e) => console.warn(`gc: upstream_check prune failed: ${e}`));
+				.bind(
+					work.through!.upstream_id,
+					work.through!.store_path_hash,
+					...(after ? [after.upstream_id, after.store_path_hash] : [])
+				)
+				.all<UpstreamCheckKey & { present: number; checked_at: string }>();
+			if (!rows.length) return true;
+			let pending: [number, string][] = [];
+			for (let i = 0; i < rows.length; i++) {
+				const row = rows[i];
+				const upstreamCutoff = cutoffByUpstream.get(row.upstream_id);
+				const expired =
+					upstreamCutoff === undefined ||
+					(row.present === VERDICT_ABSENT
+						? row.checked_at < absentCutoff
+						: row.checked_at < presentFloor && row.checked_at < upstreamCutoff);
+				if (expired) pending.push([row.upstream_id, row.store_path_hash]);
+				if (pending.length < UPSTREAM_PRUNE_DELETE_ROWS && i < rows.length - 1) continue;
+				if (pending.length) {
+					const keys = pending.map((_, j) => `(?${4 + j * 2}, ?${5 + j * 2})`).join(',');
+					await db
+						.prepare(
+							`DELETE FROM upstream_check WHERE (${upstreamCheckExpired}) ` +
+								`AND (upstream_id, store_path_hash) IN (${keys})`
+						)
+						.bind(...cutoffs, ...pending.flatMap((r) => r))
+						.run();
+					pending = [];
+				}
+				work.after = { upstream_id: row.upstream_id, store_path_hash: row.store_path_hash };
+				// Selection is not permission to delete later: the SQL above checks
+				// current expiry. Each committed chunk is a safe checkpoint even
+				// inside this page's work unit, before any more writes begin.
+				await checkpoint();
+			}
+			return rows.length < UPSTREAM_PRUNE_SCAN_ROWS;
+		});
+		if (complete) {
+			delete progress.upstreamPrune;
+			return;
+		}
+	}
 }

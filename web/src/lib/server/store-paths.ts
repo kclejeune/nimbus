@@ -51,7 +51,8 @@ export function likeTerm(q: string): string {
 /**
  * Fetch one page of store paths, sorted and optionally filtered by name.
  * Fetches one extra row to report `hasMore` without a second COUNT query.
- * A store_path tiebreak keeps offset paging stable across scroll fetches.
+ * An id tiebreak keeps offset paging stable across scroll fetches while
+ * aligning with idx_object_cache_created(cache_id, created_at).
  */
 export async function queryStorePaths(
 	db: D1Database,
@@ -66,15 +67,34 @@ export async function queryStorePaths(
 		? `WHERE c.name = ?1 AND o.store_path LIKE ?4 ESCAPE '\\'`
 		: `WHERE c.name = ?1`;
 
-	const stmt = db.prepare(
-		`SELECT o.store_path, o.store_path_hash, n.nar_size, o.created_at
-		 FROM object o
-		 JOIN cache c ON c.id = o.cache_id
-		 JOIN nar n ON n.id = o.nar_id
-		 ${where}
-		 ORDER BY ${col} ${dir}, o.store_path ASC
-		 LIMIT ?2 OFFSET ?3`
-	);
+	// When sorting by date, breaking ties on o.id in the same direction matches
+	// idx_object_cache_created(cache_id, created_at)'s implicit trailing rowid,
+	// letting SQLite stream the page directly without a full-cache temp B-tree.
+	// For date/name sorts, defer JOIN nar until after LIMIT so non-page rows
+	// never pay nar PK lookups.
+	const sql =
+		opts.sort === 'size'
+			? `SELECT o.store_path, o.store_path_hash, n.nar_size, o.created_at
+				 FROM object o
+				 JOIN cache c ON c.id = o.cache_id
+				 JOIN nar n ON n.id = o.nar_id
+				 ${where}
+				 ORDER BY ${col} ${dir}, o.id ${dir}
+				 LIMIT ?2 OFFSET ?3`
+			: `WITH page AS (
+				   SELECT o.id, o.nar_id, o.store_path, o.store_path_hash, o.created_at
+				   FROM object o
+				   JOIN cache c ON c.id = o.cache_id
+				   ${where}
+				   ORDER BY ${col} ${dir}, o.id ${dir}
+				   LIMIT ?2 OFFSET ?3
+				 )
+				 SELECT p.store_path, p.store_path_hash, n.nar_size, p.created_at
+				 FROM page p
+				 JOIN nar n ON n.id = p.nar_id
+				 ORDER BY ${opts.sort === 'date' ? 'p.created_at' : 'p.store_path'} ${dir}, p.id ${dir}`;
+
+	const stmt = db.prepare(sql);
 
 	const binds = hasQ
 		? [cacheName, opts.limit + 1, opts.offset, likeTerm(opts.q)]
@@ -118,8 +138,8 @@ export const toCrossCachePath = (p: CrossCachePath) => ({ ...toStorePath(p), cac
  * reads and joins every object in scope before LIMIT applies — 171k rows
  * for six rows on prod. Instead each cache yields its own newest
  * `offset + limit` from idx_object_cache_created, so the merge only ever
- * sees `caches × (offset + limit)` candidates. Ties break on store_path, so
- * pages stay stable.
+ * sees `caches × (offset + limit)` candidates. Ties break on id so each
+ * per-cache subquery streams straight off the index without a temp B-tree.
  */
 export async function newestAcrossCaches(
 	db: D1Database,
@@ -134,10 +154,10 @@ export async function newestAcrossCaches(
 			 FROM json_each(?1) j
 			 JOIN object o ON o.id IN (
 			   SELECT id FROM object WHERE cache_id = j.value
-			   ORDER BY created_at DESC, store_path ASC LIMIT ?2)
+			   ORDER BY created_at DESC, id DESC LIMIT ?2)
 			 JOIN cache c ON c.id = o.cache_id
 			 JOIN nar n ON n.id = o.nar_id
-			 ORDER BY o.created_at DESC, o.store_path ASC
+			 ORDER BY o.created_at DESC, o.id DESC
 			 LIMIT ?3 OFFSET ?4`
 		)
 		.bind(JSON.stringify(cacheIds), offset + limit, limit, offset)

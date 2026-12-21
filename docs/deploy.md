@@ -91,12 +91,12 @@ hostnames (and therefore through Access and the WAF, if configured).
 
 Configure at least one sign-in method that can **create** accounts:
 
-| Method                                       | Creates users | Vars                                        | Secrets                | Callback URL                                    |
-| -------------------------------------------- | ------------- | ------------------------------------------- | ---------------------- | ----------------------------------------------- |
+| Method                                       | Creates users | Vars                                        | Secrets                | Callback URL                             |
+| -------------------------------------------- | ------------- | ------------------------------------------- | ---------------------- | ---------------------------------------- |
 | Generic OIDC (Authentik, Keycloak, Auth0, …) | yes           | `OIDC_ISSUER`, `OIDC_CLIENT_ID`             | `OIDC_CLIENT_SECRET`   | `<APP_URL>/api/auth/callback/oidc`       |
-| Cloudflare Access (header assertion)         | yes           | `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`    | —                      | —                                               |
-| GitHub OAuth app                             | link only     | `GITHUB_CLIENT_ID`                          | `GITHUB_CLIENT_SECRET` | `<APP_URL>/api/auth/callback/github`            |
-| Google OAuth client                          | link only     | `GOOGLE_CLIENT_ID`                          | `GOOGLE_CLIENT_SECRET` | `<APP_URL>/api/auth/callback/google`            |
+| Cloudflare Access (header assertion)         | yes           | `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`    | —                      | —                                        |
+| GitHub OAuth app                             | link only     | `GITHUB_CLIENT_ID`                          | `GITHUB_CLIENT_SECRET` | `<APP_URL>/api/auth/callback/github`     |
+| Google OAuth client                          | link only     | `GOOGLE_CLIENT_ID`                          | `GOOGLE_CLIENT_SECRET` | `<APP_URL>/api/auth/callback/google`     |
 | Cloudflare SSO (Access for SaaS, OIDC)       | link only     | `CF_SSO_CLIENT_ID`, `CF_ACCESS_TEAM_DOMAIN` | `CF_SSO_CLIENT_SECRET` | `<APP_URL>/api/auth/callback/cloudflare` |
 
 Link-only providers sign in accounts that already exist and have linked
@@ -191,7 +191,14 @@ tokens; drizzle-generated in `web/drizzle/`, tracked in `admin_migrations`).
 Keep both cron entries from the Wrangler configuration: `0 3 * * *` starts
 nightly maintenance and `* * * * *` resumes unfinished work and retries pending
 purges. An idle GC continuation reads one small D1 checkpoint. It does not
-start another sweep. No new Durable Object binding or D1 migration is needed
+start another sweep. Checkpoint reads and lock acquisition are inside the
+continuation's recovery guard. An initial transient checkpoint read gets at
+most one retry: resource/account throttling waits 10–15 seconds, other transient
+failures wait 250–500 ms. Continued failure leaves the existing checkpoint
+untouched for a later cron and emits `nimbus.gc.deferred` with
+`stage=bootstrap`; there are no cleanup writes without a lock. A recovered
+nightly read retains the request to start maintenance.
+No new Durable Object binding or D1 migration is needed
 for continuations; the GC traversal indexes have their own
 `2026-11-06-gc-traversal-indexes.sql` migration.
 
@@ -206,22 +213,64 @@ current phase, and counters may undercount work committed before cancellation.
 Deletion receipts in `path_purge` survive independently and are committed in
 the same transaction as metadata removal.
 
-The initial pacing policy allows about one second of reported SQL execution
-per ten-second window. Reference windows start at 50 objects and adapt to
-fanout. This is a soft application budget, not a Cloudflare quota: a single
-query or reachability/deletion unit can exceed it. Background GC yields to
+The pacing policy allows about one second of reported SQL execution and
+1,000 reported row writes per ten-second window. Fast bulk writes can otherwise
+consume substantial primary capacity without exhausting the SQL-time budget.
+Reference windows inspect at most 50 object IDs and target at most 250 source
+references before adapting to SQL cost. An individual object's edges and
+watermark stay atomic, so one unusually large object can exceed that target.
+These are soft application budgets, not Cloudflare quotas: a single
+query or reachability/deletion unit can exceed them. Background GC yields to
 cron when its budget or 20-second slice is exhausted; it does not accumulate
 pacing sleeps inside a phase. Root refreshes checkpoint each completed
 read/update pair, and orphan cleanup checkpoints preparation and bounded chunk
-batches. Large deletion units finish at least one atomic batch after a slow
-selection, then check the deadline before further batches and select victims
-afresh on resume. Manual GC retains inline pacing. The `nimbus.gc.phase` and
+batches. Upstream-verdict pruning scans 256 rows at a time using the existing
+`(upstream_id, store_path_hash)` primary key and deletes at most 48 expired keys
+per statement. It saves a fixed cutoff time, upper key and continuation cursor
+in the GC job. Each deletion rechecks expiry and the current upstream TTL,
+so concurrent verdict refreshes survive; completed chunks can resume without
+restarting the table scan. Integrity monitoring checkpoints its probe separately, then counts
+and collects examples in pages of 256 objects. Automatic broken-closure
+discovery scans 512 reference hashes at a time and saves covered-window cursors
+before yielding; the same cache resumes on the next cron. Interactive Settings
+and CLI scans expose continuation progress, including covered windows with no
+unresolved dependencies. Automatic cleanup saves every completed plan; after
+three resource failures in an advisory phase, it defers that phase and finishes
+later maintenance. Deferred integrity checks retain the previous warning. Normal budget yields are informational;
+resource rejections and unexpected errors remain warnings. Large deletion
+units finish at least one atomic batch after a slow selection, then check the
+deadline before further batches and select victims
+afresh on resume. The admin Settings page queues manual collection and preview
+through the same resumable cron job; direct API/CLI GC retains inline pacing.
+The `nimbus.gc.phase` and
 `nimbus.gc.deferred` events report cumulative SQL time, rows read/written,
-statement counts and pacing waits for that invocation.
+statement counts and pacing waits for that invocation. Budget yields include
+`budgets`, an array containing `sql`, `writes`, and/or `deadline`; multiple
+exhausted budgets are reported together. Deferred logs retain `reason=budget`
+and capture the limits at the time of the yield. Phase-completion logs include
+`yielded` and the same budget details when the next phase is deferred, even
+when no exception was thrown. Resource failures remain `reason=resources`.
 
 The existing purge Durable Object remains optional and recommended for global
 tag batching and prompt repair recovery. Without it, purges use the existing
 journal/retry paths. GC continuations use cron/D1 regardless of that binding.
+
+Settings dependency checks can cover one cache or all live caches (admins).
+Each browser-driven batch saves per-cache progress in D1; refreshing resumes
+it, while closing the page pauses advancement until it is opened again.
+Checks never remove paths. Removal requires a fresh, signed preview for the
+named cache, and its durable receipt distinguishes metadata removal from
+pending edge invalidation. GC remains instance-wide regardless of that selector.
+
+Fresh Settings loads read small configuration/progress rows instead of live
+orphan counts. Overview and storage-usage display reads share bounded,
+per-binding caches (30–60 seconds); transient D1 failures can retain successful
+values for up to five minutes, with an explicit stale/unavailable notice.
+Successful UI mutations clear these display caches in the current isolate;
+other isolates expire them normally. Roles, account status, grants, tokens,
+mutation checks and authenticated HTML are not cached by this mechanism.
+Access checks retry transient failures and fail closed with a retryable 503.
+No new schema migration, Durable Object or binding is needed for this UI state.
 
 ### Automatic broken-closure cleanup
 
@@ -289,7 +338,9 @@ custom-rule and rate-limit phases from your configured hostnames:
 - App host: block scanner paths and malformed requests.
 - Both hosts: block requests from the countries in `BLOCKED_COUNTRIES`
   (`CN`, `RU`; edit the list, or empty it, for your deployment).
-- Rate limit: 5000 `.narinfo`/`/nar/` requests per 10 s per IP and colo.
+- Rate limit: 25,000 `.narinfo`/`/nar/` requests per 10 s per IP and colo,
+  with a 10-second mitigation window. Backend-work admission remains separate;
+  this edge limit leaves headroom for fast cache hits and parallel CI pulls.
 
 The script **owns both phases for the whole zone**: every run replaces all
 custom and rate-limit WAF rules on it, including ones added in the dashboard

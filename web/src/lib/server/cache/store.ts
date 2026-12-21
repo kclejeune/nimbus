@@ -1,3 +1,4 @@
+import { upstreamRefusal } from './upstream-refusal';
 // Cached read path of the binary-cache API, served behind the CachedStore
 // entrypoint (worker-entry.ts) with Workers Caching enabled — on an edge cache
 // hit none of this code runs, and neither D1 nor R2 is touched. Requests only
@@ -11,9 +12,10 @@
 import {
 	serveManifest,
 	loadManifest,
+	readManifest,
 	serveTouch,
 	serveCandidates,
-	candidateSnapshot,
+	readFreshCandidates,
 	candidateTag,
 	internalRequest,
 	chargeBackendRead,
@@ -23,7 +25,12 @@ import {
 	FILLED_AT_HEADER
 } from './metadata';
 import { errorResponse, withVisibility } from '../attic/http';
-import { addNarInfoSignature, buildNarInfo, narInfoSignatureValid } from '../attic/narinfo';
+import {
+	addNarInfoSignature,
+	buildNarInfo,
+	buildNarInfoWithStatus,
+	compressionExtension
+} from '../attic/narinfo';
 import { absoluteNarinfoUrl } from '../attic/nar-url';
 import { extractPublicKey } from '../attic/signing';
 import { hedgedReplicaRead } from './read-hedge';
@@ -46,11 +53,17 @@ import { clearAbsent, getProxyKeypair, pickReadableWinner } from './proxy';
 import { purgeCoalesced } from './purge';
 import { RateBudget } from './rate-budget';
 import { TtlMemo } from './ttl-memo';
-import { withR2Retry, newFixedLengthStream, type ExecutionContext } from './platform';
+import {
+	withR2Retry,
+	newFixedLengthStream,
+	mapConcurrent,
+	CACHEABLE_NAR_BYTES,
+	type ExecutionContext
+} from './platform';
 import { measure, countLoopbackFallback, streamObservation } from './latency';
 import { stripSha256 } from '../attic/nix-base32';
 import { readRpcResult } from './rpc';
-import { readStoreMetadata, withStoreRecovery } from './store-transport';
+import { readStoreMetadata, withStoreRecovery, isStoreTransportFailure } from './store-transport';
 import { withSpan } from './tracing';
 
 type Env = App.Platform['env'];
@@ -218,6 +231,24 @@ export function proxyNarinfoUrl(
 	return url;
 }
 
+/** Map a NAR URL's trailing extension to its canonical codec name (`'none'`
+ * for a bare `.nar`, undefined for an unknown alias). Keeping a closed set of
+ * 5 canonical suffixes prevents cache-key busting while keeping multi-codec
+ * NARs (`.nar`, `.nar.zst`, `.nar.gz`, `.nar.xz`, `.nar.br`) distinct in both
+ * edge cache and D1 lookup. */
+export function narExtensionCompression(filename: string): string | undefined {
+	if (filename.endsWith('.zst') || filename.endsWith('.zstd')) return 'zstd';
+	if (filename.endsWith('.gz') || filename.endsWith('.gzip')) return 'gzip';
+	if (filename.endsWith('.xz')) return 'xz';
+	if (filename.endsWith('.br')) return 'brotli';
+	if (filename.endsWith('.nar')) return 'none';
+	return undefined;
+}
+
+function canonicalNarSuffix(filename: string): string {
+	return `.nar${compressionExtension(narExtensionCompression(filename) ?? '')}`;
+}
+
 /**
  * NAR URL as the gateway keys it for the edge cache, derived from the client
  * request so a store miss lands on the same origin.
@@ -255,8 +286,10 @@ export function narStoreUrl(
 	filename: string
 ): URL {
 	const url = new URL(request.url);
-	// serveNar resolves only the prefix. Extension aliases must share its key.
-	const canonical = `${filename.split('.')[0]}.nar`;
+	// Fold arbitrary mid-name aliases (e.g. `<hash>.random.nar.zst`) while
+	// preserving the canonical codec extension so multi-codec public NARs do
+	// not collide on one edge entry.
+	const canonical = `${filename.split('.')[0]}${canonicalNarSuffix(filename)}`;
 	url.pathname =
 		cache.is_public === 1 ? `/_nar_v2/${canonical}` : `/_nar_scoped_v2/${cache.id}/${canonical}`;
 	url.search = '';
@@ -349,8 +382,18 @@ async function serveStoreInner(
 		);
 	if (segments.length === 3 && segments[0] === '_touch' && /^\d+$/.test(segments[1]))
 		return serveTouch(env, Number(segments[1]), decodeURIComponent(segments[2]), request);
-	if (segments.length === 3 && segments[0] === '_manifest' && /^(public|\d+)$/.test(segments[1]))
-		return serveManifest(env, segments[1], decodeURIComponent(segments[2]), ctx);
+	if (
+		(segments.length === 3 || segments.length === 4) &&
+		segments[0] === '_manifest' &&
+		/^(public|\d+)$/.test(segments[1])
+	)
+		return serveManifest(
+			env,
+			segments[1],
+			decodeURIComponent(segments[2]),
+			ctx,
+			segments[3] ? decodeURIComponent(segments[3]) : undefined
+		);
 	// Charges its own budget, and only when there are upstreams to probe.
 	if (segments[0] === UPSTREAM_NAR_PREFIX) {
 		// Root: /_upstream_nar/~/<file>; per cache: /_upstream_nar/<name>/<id>/<file>.
@@ -405,7 +448,7 @@ async function serveStoreInner(
 	// gateway authorizes against the requested cache and stamps visibility
 	// before forwarding here.
 	if (segments.length === 2 && segments[0] === '_nar_v2') {
-		return serveNar(env, ctx, segments[1]);
+		return serveNar(request, env, ctx, segments[1]);
 	}
 	// Private caches take a cache-scoped route instead (narStoreUrl above).
 	// Digits only: Number() would accept '', ' 3', '1e3' and '0x2', each a
@@ -413,7 +456,7 @@ async function serveStoreInner(
 	// bytes.
 	if (segments.length === 3 && segments[0] === '_nar_scoped_v2') {
 		if (!/^\d+$/.test(segments[1])) return errorResponse(400, 'Invalid cache scope');
-		return serveNar(env, ctx, segments[2], Number(segments[1]));
+		return serveNar(request, env, ctx, segments[2], Number(segments[1]));
 	}
 	return errorResponse(404, 'Not found');
 }
@@ -437,7 +480,11 @@ async function serveAnonymousNarInfo(
 	hash: string
 ): Promise<Response> {
 	if (hash.length !== 32) return errorResponse(400, 'Invalid store path hash');
-	const { rows, filledAt, fresh } = await candidateSnapshot(env, hash, ctx);
+	// Read candidates directly rather than nesting a /_meta/path loopback:
+	// when both the envelope and /_meta expired together under SWR, a stale
+	// /_meta snapshot forced this envelope to Cache-Control: no-store (BYPASS),
+	// evicting the edge entry on every revalidation.
+	const { rows, filledAt } = await readFreshCandidates(env, 'path', hash, ctx);
 	const winner = pickReadableWinner(null, rows);
 	let proxySigningAvailable = !winner;
 	let response: Response;
@@ -456,7 +503,7 @@ async function serveAnonymousNarInfo(
 		if (winner) {
 			let pk: string | null = null;
 			try {
-				pk = extractPublicKey(await getProxyKeypair(env));
+				pk = extractPublicKey(await getProxyKeypair(env, ctx));
 				proxySigningAvailable = true;
 			} catch {
 				/* Existing unsigned/stored-signature fallback. */
@@ -512,16 +559,18 @@ async function serveAnonymousNarInfo(
 		)
 	);
 	const cacheable =
-		fresh &&
 		(response.ok || (!winner && response.status === 404)) &&
 		proxySigningAvailable &&
 		!response.headers.get('Cache-Control')?.includes('no-store');
+	const tags = [CANDIDATES_TAG, candidateTag('path', hash), response.headers.get('Cache-Tag')]
+		.filter(Boolean)
+		.join(',');
 	return Response.json(envelope, {
 		headers: {
 			'Cache-Control': cacheable
 				? candidatePolicy.replace(/max-age=\d+/, `max-age=${ttl}`)
 				: 'no-store',
-			'Cache-Tag': `${CANDIDATES_TAG},${candidateTag('path', hash)},${response.headers.get('Cache-Tag') ?? ''}`,
+			'Cache-Tag': tags,
 			[FILLED_AT_HEADER]: String(filledAt)
 		}
 	});
@@ -540,7 +589,7 @@ async function serveProxyNarInfo(
 		hedgedReplicaRead(env.ATTIC_DB, ctx, (source) =>
 			db.findObjectWithChunks(source, cacheName, storePathHash)
 		),
-		getProxyKeypair(env).catch((e) => {
+		getProxyKeypair(env, ctx).catch((e) => {
 			console.warn(`proxy keypair unavailable, serving stored sigs: ${e}`);
 			return null;
 		})
@@ -550,21 +599,18 @@ async function serveProxyNarInfo(
 	// deletion race — no upstream fallback at the root, no negative caching.
 	if (!found) return errorResponse(404, 'Not found', 'NoSuchObject');
 
-	const narinfo = await buildNarInfo(found.object, found.nar, found.chunks, keypair);
+	const { text: narinfo, signed } = await buildNarInfoWithStatus(
+		found.object,
+		found.nar,
+		found.chunks,
+		keypair
+	);
 
 	// Same tags as the per-cache entry: GC/upload purges cover both.
 	const response = narinfoResponse(narinfo, cacheName, storePathHash, cache.is_public === 1);
 	// Key lookup or signing can fail even after the caller selected a ?pk key.
 	// Never let that fallback poison either the body entry or an anonymous
 	// envelope: recovery must produce a proxy-signed response on the next read.
-	let signed = false;
-	if (keypair) {
-		try {
-			signed = await narInfoSignatureValid(narinfo, extractPublicKey(keypair));
-		} catch {
-			// Verification/key access failed; retain the fallback for this request.
-		}
-	}
 	if (!signed) response.headers.set('Cache-Control', 'no-store');
 	return response;
 }
@@ -585,52 +631,63 @@ async function serveRootUpstreamNarInfo(
 ): Promise<Response> {
 	if (storePathHash.length !== 32) return errorResponse(400, 'Invalid store path hash');
 
-	const session = db.readSession(env.ATTIC_DB);
-	const upstreams = await allLiveUpstreams(env.ATTIC_DB, ctx, await cachedUpstreamConfig(env, ctx));
-	// The cache-wide ~upstream tag lets registry changes purge every root
-	// passthrough in one call, like cacheTag() does for a real cache.
-	const tag = `${narinfoTag(ROOT_UPSTREAM_TAG_NS, storePathHash)},${ROOT_UPSTREAM_TAG}`;
-
-	const hit =
-		upstreams.length > 0
-			? await fetchUpstreamNarInfo(session, upstreams, storePathHash, ctx, {
-					env,
-					ip: clientIp
-				})
-			: null;
-	// A refused probe budget must not become an edge-cached 404 shared by
-	// every client: errorResponse is no-store, so the refusal dies with this
-	// response.
-	if (isUncertain(hit))
-		return errorResponse(
-			503,
-			hit === PROBE_REFUSED
-				? 'Upstream probe budget exhausted'
-				: 'Upstream temporarily unavailable',
-			undefined,
-			{
-				'Retry-After': '60'
-			}
+	try {
+		const session = db.readSession(env.ATTIC_DB);
+		const upstreams = await allLiveUpstreams(
+			env.ATTIC_DB,
+			ctx,
+			await cachedUpstreamConfig(env, ctx)
 		);
-	if (hit) {
-		try {
-			// Unknown-path 404s need no signing key or cold-isolate D1 read.
-			const keypair = await getProxyKeypair(env);
-			const text = await addNarInfoSignature(hit.text, keypair);
-			return withVisibility(upstreamNarinfoResponse({ ...hit, text }, tag), true);
-		} catch (error) {
-			// A foreign-signature fallback would still fail for proxy-only clients.
-			// Do not cache it: key access/signing must retry on the next request.
-			console.warn(`upstream proxy signing failed: ${error}`);
-			return errorResponse(503, 'Narinfo signing temporarily unavailable', undefined, {
-				'Retry-After': '60'
-			});
+		// The cache-wide ~upstream tag lets registry changes purge every root
+		// passthrough in one call, like cacheTag() does for a real cache.
+		const tag = `${narinfoTag(ROOT_UPSTREAM_TAG_NS, storePathHash)},${ROOT_UPSTREAM_TAG}`;
+
+		const hit =
+			upstreams.length > 0
+				? await fetchUpstreamNarInfo(session, upstreams, storePathHash, ctx, {
+						env,
+						ip: clientIp
+					})
+				: null;
+		// A refused probe budget must not become an edge-cached 404 shared by
+		// every client: errorResponse is no-store, so the refusal dies with this
+		// response.
+		if (isUncertain(hit)) {
+			upstreamRefusal(hit === PROBE_REFUSED ? 'probe_budget' : 'upstream_unavailable');
+			return errorResponse(
+				503,
+				hit === PROBE_REFUSED
+					? 'Upstream probe budget exhausted'
+					: 'Upstream temporarily unavailable',
+				undefined,
+				{
+					'Retry-After': '60'
+				}
+			);
 		}
+		if (hit) {
+			try {
+				// Unknown-path 404s need no signing key or cold-isolate D1 read.
+				const keypair = await getProxyKeypair(env, ctx);
+				const text = await addNarInfoSignature(hit.text, keypair);
+				return withVisibility(upstreamNarinfoResponse({ ...hit, text }, tag), true);
+			} catch (error) {
+				// A foreign-signature fallback would still fail for proxy-only clients.
+				// Do not cache it: key access/signing must retry on the next request.
+				upstreamRefusal('signing', { errorType: error instanceof Error ? error.name : 'unknown' });
+				return errorResponse(503, 'Narinfo signing temporarily unavailable', undefined, {
+					'Retry-After': '60'
+				});
+			}
+		}
+		const absent = errorResponse(404, 'Not found', 'NoSuchObject');
+		absent.headers.set('Cache-Control', NARINFO_404_CACHE_CONTROL);
+		absent.headers.set('Cache-Tag', tag);
+		return withVisibility(absent, true);
+	} catch (error) {
+		upstreamRefusal('lookup_error', { errorType: error instanceof Error ? error.name : 'unknown' });
+		throw error;
 	}
-	const absent = errorResponse(404, 'Not found', 'NoSuchObject');
-	absent.headers.set('Cache-Control', NARINFO_404_CACHE_CONTROL);
-	absent.headers.set('Cache-Tag', tag);
-	return withVisibility(absent, true);
 }
 
 // Upstream NAR redirects, resolved behind the edge so repeat requests for
@@ -821,29 +878,27 @@ function prefetchReferences(
 	// sequential.
 	ctx.waitUntil(
 		(async () => {
-			const warms: Promise<void>[] = [];
+			const toWarm: string[] = [];
 			for (const hash of candidates) {
 				const key = `${cacheName}:${hash}`;
 				if (recentPrefetches.get(key)) continue;
 				if (!(await takePrefetchBudget(env))) break;
 				recentPrefetches.set(key, true);
+				toWarm.push(hash);
+			}
+			await mapConcurrent(toWarm, 4, async (hash) => {
 				const url = new URL(base);
 				url.pathname = `/${cacheName}/${hash}.narinfo`;
-				warms.push(
-					(async () => {
-						try {
-							const res = await store.fetch(
-								new Request(url, { headers: { [PREFETCH_MARKER_HEADER]: '1' } })
-							);
-							// narinfo bodies are tiny; consume so the cache write completes.
-							await res.arrayBuffer();
-						} catch {
-							// best-effort
-						}
-					})()
-				);
-			}
-			await Promise.all(warms);
+				try {
+					const res = await store.fetch(
+						new Request(url, { headers: { [PREFETCH_MARKER_HEADER]: '1' } })
+					);
+					// narinfo bodies are tiny; consume so the cache write completes.
+					await res.arrayBuffer();
+				} catch {
+					// best-effort
+				}
+			});
 		})()
 	);
 }
@@ -930,6 +985,7 @@ async function serveNarInfo(
  * gateway passes it for private caches only (see narStoreUrl above). Unscoped
  * lookups resolve only NARs reachable from a live public cache. */
 async function serveNar(
+	request: Request,
 	env: Env,
 	ctx: ExecutionContext | undefined,
 	filename: string,
@@ -937,10 +993,16 @@ async function serveNar(
 ): Promise<Response> {
 	const narHashRaw = filename.split('.')[0];
 	if (!narHashRaw) return errorResponse(400, 'Invalid NAR path');
+	const requestedCompression = narExtensionCompression(filename);
 
-	// Measured separately: the manifest is a nested loopback (a second
-	// CachedStore hop, D1 on a miss) whose share of the NAR tail is unknown.
-	const found = await measure('manifest', () => loadManifest(env, ctx, narHashRaw, cacheId));
+	// Read the manifest directly from D1 when available: serveNar already runs
+	// behind a year-long immutable edge cache, so a nested /_manifest loopback
+	// (30 s TTL) missed on nearly every NAR miss while adding another RPC hop.
+	const found = await measure('manifest', () =>
+		env.ATTIC_DB
+			? readManifest(env, narHashRaw, cacheId, ctx, requestedCompression)
+			: loadManifest(env, ctx, narHashRaw, cacheId, requestedCompression)
+	);
 	if (!found) {
 		// The gateway turns this 404 into an upstream redirect when the cache
 		// has upstreams (passthrough narinfo NAR URLs resolve that way).
@@ -995,16 +1057,16 @@ async function serveNar(
 	// Workers Paid does not raise the zone's 512 MB cacheable-object cap.
 	// Cache individual chunks when the assembled response cannot be cached.
 	const chunkStore =
-		totalSize === null || totalSize > 512 * 1024 * 1024 ? ctx?.exports?.CachedStore : undefined;
+		totalSize === null || totalSize > CACHEABLE_NAR_BYTES ? ctx?.exports?.CachedStore : undefined;
 	// A known wire length lets the runtime reject incomplete responses.
 	const { readable, writable } =
 		totalSize === null
 			? new TransformStream<Uint8Array, Uint8Array>()
 			: newFixedLengthStream(totalSize);
-	if (totalSize === null || totalSize > 512 * 1024 * 1024) {
+	if (totalSize === null || totalSize > CACHEABLE_NAR_BYTES) {
 		baseHeaders.set('Cache-Control', 'no-store');
 	}
-	const stream = streamObservation(keys.length, totalSize, narHashRaw);
+	const stream = streamObservation(keys.length, totalSize, narHashRaw, request);
 	const pump = async () => {
 		// Queue of gets for chunks not yet piped, in key order; fill() tops it
 		// up to the lookahead window.
@@ -1020,7 +1082,8 @@ async function serveNar(
 				);
 				if (response.ok && response.body) return { body: response.body, source: 'cache' };
 				await response.body?.cancel().catch(() => {});
-				if (response.status !== 502) throw new Error(`Chunk cache returned ${response.status}`);
+				if (!isStoreTransportFailure(response.status))
+					throw new Error(`Chunk cache returned ${response.status}`);
 				countLoopbackFallback();
 			}
 			const object = await withR2Retry(() => env.CACHE_BUCKET.get(key));
