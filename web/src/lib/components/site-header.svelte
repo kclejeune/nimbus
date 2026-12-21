@@ -61,8 +61,9 @@
 			<span class="hidden sm:inline">Search</span>
 			<kbd
 				class="ms-auto hidden rounded border bg-subtle px-1.5 font-sans text-[0.6875rem] sm:inline"
-				>{mod}K</kbd
 			>
+				{mod}K
+			</kbd>
 			<span class="sr-only sm:hidden">Search</span>
 		</button>
 		<Button

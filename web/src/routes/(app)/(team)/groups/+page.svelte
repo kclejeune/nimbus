@@ -33,9 +33,9 @@
 				<Input id="name" name="name" required placeholder="developers" />
 			</div>
 			<div class="min-w-56 grow space-y-2">
-				<Label for="description"
-					>Description <span class="font-normal text-muted-foreground">(optional)</span></Label
-				>
+				<Label for="description">
+					Description <span class="font-normal text-muted-foreground">(optional)</span>
+				</Label>
 				<Input id="description" name="description" placeholder="Who this group is for" />
 			</div>
 			<Button type="submit"><Plus /> Create group</Button>

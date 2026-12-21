@@ -70,36 +70,39 @@
 			{#if report.references.length > 0}
 				<div class="max-h-64 overflow-auto rounded-md border">
 					<table class="w-full text-left text-xs">
-						<thead class="bg-subtle text-muted-foreground"
-							><tr
-								><th class="px-3 py-2 font-medium">Dependency</th><th class="px-3 py-2 font-medium"
-									>Status</th
-								><th class="hidden px-3 py-2 text-right font-medium sm:table-cell">Referrers</th
-								></tr
-							></thead
-						>
-						<tbody
-							>{#each report.references as ref (ref.hash)}<tr class="border-t"
-									><td class="max-w-0 px-3 py-2"
-										><StorePath path={ref.store_path} wide /><span
+						<thead class="bg-subtle text-muted-foreground">
+							<tr>
+								<th class="px-3 py-2 font-medium">Dependency</th><th class="px-3 py-2 font-medium">
+									Status
+								</th><th class="hidden px-3 py-2 text-right font-medium sm:table-cell">
+									Referrers
+								</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each report.references as ref (ref.hash)}<tr class="border-t">
+									<td class="max-w-0 px-3 py-2">
+										<StorePath path={ref.store_path} wide /><span
 											class="mt-1 block text-muted-foreground sm:hidden"
-											>{formatCount(ref.referrers)}
-											{ref.referrers === 1 ? 'referrer' : 'referrers'}</span
-										></td
-									><td
+										>
+											{formatCount(ref.referrers)}
+											{ref.referrers === 1 ? 'referrer' : 'referrers'}
+										</span>
+									</td><td
 										class="px-3 py-2 whitespace-nowrap"
 										class:text-warning={ref.status === 'missing'}
 										class:text-success={ref.status === 'covered'}
-										>{ref.status === 'missing'
+									>
+										{ref.status === 'missing'
 											? 'Missing'
 											: ref.status === 'covered'
 												? 'Covered'
-												: 'Unverified'}</td
-									><td class="hidden px-3 py-2 text-right tabular-nums sm:table-cell"
-										>{formatCount(ref.referrers)}</td
-									></tr
-								>{/each}</tbody
-						>
+												: 'Unverified'}
+									</td><td class="hidden px-3 py-2 text-right tabular-nums sm:table-cell">
+										{formatCount(ref.referrers)}
+									</td>
+								</tr>{/each}
+						</tbody>
 					</table>
 				</div>
 			{:else}
@@ -158,16 +161,17 @@
 										class="shrink-0 text-xs"
 										class:text-destructive={!object.blocked}
 										class:text-muted-foreground={!!object.blocked}
-										>{object.blocked ? 'Protected' : 'Remove'}</span
 									>
+										{object.blocked ? 'Protected' : 'Remove'}
+									</span>
 								</li>{/each}
 						</ul>
 					</details>
 					{#if report.truncated}
 						<p class="text-warning">
-							This preview is incomplete. Review the full plan with <code
-								>nimbus purge SERVER:{report.cache.name}</code
-							>
+							This preview is incomplete. Review the full plan with <code>
+								nimbus purge SERVER:{report.cache.name}
+							</code>
 							before applying it with <code>--apply</code>.
 						</p>
 					{:else if result}
@@ -207,10 +211,9 @@
 								variant="destructive"
 								size="sm"
 								disabled={checking || removing || previewExpired}
-								><Trash2 />{removing
-									? 'Removing…'
-									: `Remove ${formatCount(removable)} broken paths`}</Button
 							>
+								<Trash2 />{removing ? 'Removing…' : `Remove ${formatCount(removable)} broken paths`}
+							</Button>
 						</form>
 					{/if}
 				</div>
@@ -243,8 +246,10 @@
 						type="submit"
 						variant="outline"
 						size="sm"
-						disabled={checking || removing || previewExpired}>Continue scanning dependencies</Button
+						disabled={checking || removing || previewExpired}
 					>
+						Continue scanning dependencies
+					</Button>
 				</form>
 			{/if}
 			<p class="text-xs text-muted-foreground">

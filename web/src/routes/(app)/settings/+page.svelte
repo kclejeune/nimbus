@@ -235,9 +235,9 @@
 			{#if lastRun}
 				<div class="mt-5 space-y-3 border-t pt-4 text-sm">
 					<p class="text-muted-foreground">
-						Last completed across all caches <span class="text-foreground" title={lastRun.at}
-							>{formatRelativeTime(lastRun.at)}</span
-						>: removed {formatCount(lastRunReclaimed)} paths ({formatCount(
+						Last completed across all caches <span class="text-foreground" title={lastRun.at}>
+							{formatRelativeTime(lastRun.at)}
+						</span>: removed {formatCount(lastRunReclaimed)} paths ({formatCount(
 							lastRun.stats.expired_objects_reaped ?? 0
 						)} expired, {formatCount(
 							(lastRun.stats.size_evicted_objects ?? 0) +

@@ -55,9 +55,9 @@
 							{/if}
 							{#if p.typeToConfirm}
 								<label for={inputId} class="mt-4 block text-sm">
-									Type <code class="rounded bg-muted px-1 py-px font-mono text-[0.8125rem]"
-										>{p.typeToConfirm}</code
-									> to confirm
+									Type <code class="rounded bg-muted px-1 py-px font-mono text-[0.8125rem]">
+										{p.typeToConfirm}
+									</code> to confirm
 								</label>
 								<Input
 									id={inputId}

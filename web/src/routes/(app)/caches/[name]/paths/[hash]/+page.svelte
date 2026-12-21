@@ -181,9 +181,9 @@
 
 	<Panel title="Retention" class="mb-6">
 		{#snippet actions()}
-			<StatusBadge tone={r.status.tone} dot={r.status.tone !== 'neutral'}
-				>{r.status.label}</StatusBadge
-			>
+			<StatusBadge tone={r.status.tone} dot={r.status.tone !== 'neutral'}>
+				{r.status.label}
+			</StatusBadge>
 			{#if data.canPin}
 				{#if data.pins.named.length > 0}
 					<Button variant="ghost" size="sm" href="{cacheHref}/pins">Manage pins</Button>
@@ -260,8 +260,9 @@
 			<div>
 				<dt class="text-xs font-medium text-muted-foreground">Pushed by</dt>
 				<dd class="mt-1 font-mono text-[0.8125rem]">
-					{#if o.createdBy}{o.createdBy}{:else}<span class="text-muted-foreground">Unknown</span
-						>{/if}
+					{#if o.createdBy}{o.createdBy}{:else}<span class="text-muted-foreground">
+							Unknown
+						</span>{/if}
 				</dd>
 			</div>
 			<div class="min-w-0">
@@ -297,9 +298,9 @@
 						<li class="flex flex-wrap items-center gap-2">
 							<Pin class="size-3.5 text-primary" />
 							<code class="code-chip">{pin.name}</code>
-							<span class="text-muted-foreground"
-								>Revision from {formatIsoDateTime(pin.createdAt)}</span
-							>
+							<span class="text-muted-foreground">
+								Revision from {formatIsoDateTime(pin.createdAt)}
+							</span>
 							{#if pin.note}
 								<span class="text-muted-foreground">{pin.note}</span>
 							{/if}
@@ -410,9 +411,9 @@
 					<tbody>
 						{#each chunksPaged as chunk (chunk.seq)}
 							<tr>
-								<td class="font-mono text-[0.8125rem] text-muted-foreground tabular-nums"
-									>{chunk.seq}</td
-								>
+								<td class="font-mono text-[0.8125rem] text-muted-foreground tabular-nums">
+									{chunk.seq}
+								</td>
 								<td class="font-mono text-xs break-all">{chunk.chunkHash}</td>
 								<td class="num">
 									{chunk.chunkSize != null ? formatBytes(chunk.chunkSize) : '—'}
@@ -420,8 +421,9 @@
 								<td class="num">
 									{chunk.fileSize != null ? formatBytes(chunk.fileSize) : '—'}
 								</td>
-								<td class="font-mono text-[0.8125rem] text-muted-foreground">{chunk.compression}</td
-								>
+								<td class="font-mono text-[0.8125rem] text-muted-foreground">
+									{chunk.compression}
+								</td>
 								<td>
 									{#if chunk.sharedNars > 0}
 										<StatusBadge tone="success">

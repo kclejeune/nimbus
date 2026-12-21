@@ -220,17 +220,19 @@
 			<div
 				class="flex items-center gap-4 border-t bg-subtle px-4 py-2 text-xs text-muted-foreground"
 			>
-				<span class="inline-flex items-center gap-1.5"
-					><kbd class="rounded border bg-background px-1 font-sans">↑</kbd><kbd
-						class="rounded border bg-background px-1 font-sans">↓</kbd
-					> to move</span
-				>
-				<span class="inline-flex items-center gap-1.5"
-					><kbd class="rounded border bg-background px-1"><CornerDownLeft class="size-3" /></kbd> to open</span
-				>
-				<span class="ms-auto inline-flex items-center gap-1.5"
-					><kbd class="rounded border bg-background px-1 font-sans">esc</kbd> to close</span
-				>
+				<span class="inline-flex items-center gap-1.5">
+					<kbd class="rounded border bg-background px-1 font-sans">↑</kbd><kbd
+						class="rounded border bg-background px-1 font-sans"
+					>
+						↓
+					</kbd> to move
+				</span>
+				<span class="inline-flex items-center gap-1.5">
+					<kbd class="rounded border bg-background px-1"><CornerDownLeft class="size-3" /></kbd> to open
+				</span>
+				<span class="ms-auto inline-flex items-center gap-1.5">
+					<kbd class="rounded border bg-background px-1 font-sans">esc</kbd> to close
+				</span>
 			</div>
 		</Dialog.Content>
 	</Dialog.Portal>

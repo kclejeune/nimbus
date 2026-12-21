@@ -130,8 +130,9 @@
 				{#each data.access.memberships as g (g.id)}
 					<StatusBadge
 						title={g.source === 'sso' ? 'Membership synced from the SSO groups claim' : undefined}
-						>{g.name}</StatusBadge
 					>
+						{g.name}
+					</StatusBadge>
 				{/each}
 			</p>
 		{/if}

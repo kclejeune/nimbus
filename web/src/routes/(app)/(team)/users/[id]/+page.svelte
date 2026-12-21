@@ -123,9 +123,9 @@
 						<li class="flex items-center gap-2 px-5 py-3 text-sm">
 							<a href="/groups/{membership.id}" class="row-link">{membership.name}</a>
 							{#if membership.source === 'sso'}
-								<StatusBadge title="Membership synced from the SSO groups claim"
-									>Synced from SSO</StatusBadge
-								>
+								<StatusBadge title="Membership synced from the SSO groups claim">
+									Synced from SSO
+								</StatusBadge>
 							{/if}
 						</li>
 					{/each}

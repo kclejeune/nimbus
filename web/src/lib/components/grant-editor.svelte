@@ -50,8 +50,9 @@
 								<a
 									href="/caches/{grant.pattern}/access"
 									class="code-chip underline-offset-4 hover:text-primary hover:underline"
-									>{grant.pattern}</a
 								>
+									{grant.pattern}
+								</a>
 							{:else}
 								<code class="code-chip">{grant.pattern}</code>
 							{/if}

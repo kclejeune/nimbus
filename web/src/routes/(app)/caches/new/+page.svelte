@@ -57,12 +57,12 @@
 								class="mt-0.5 size-4 border-input text-primary focus:ring-0 focus:ring-offset-0"
 							/>
 							<span>
-								<span class="flex items-center gap-1.5 text-sm font-medium"
-									><Lock class="size-3.5" /> Private</span
-								>
-								<span class="mt-0.5 block text-xs text-muted-foreground"
-									>Pulling requires a token with read access.</span
-								>
+								<span class="flex items-center gap-1.5 text-sm font-medium">
+									<Lock class="size-3.5" /> Private
+								</span>
+								<span class="mt-0.5 block text-xs text-muted-foreground">
+									Pulling requires a token with read access.
+								</span>
 							</span>
 						</label>
 						<label
@@ -76,12 +76,12 @@
 								class="mt-0.5 size-4 border-input text-primary focus:ring-0 focus:ring-offset-0"
 							/>
 							<span>
-								<span class="flex items-center gap-1.5 text-sm font-medium"
-									><Globe class="size-3.5" /> Public</span
-								>
-								<span class="mt-0.5 block text-xs text-muted-foreground"
-									>Anyone can pull. Pushing needs a token.</span
-								>
+								<span class="flex items-center gap-1.5 text-sm font-medium">
+									<Globe class="size-3.5" /> Public
+								</span>
+								<span class="mt-0.5 block text-xs text-muted-foreground">
+									Anyone can pull. Pushing needs a token.
+								</span>
 							</span>
 						</label>
 					</div>
