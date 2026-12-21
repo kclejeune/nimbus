@@ -1,4 +1,4 @@
-import { GcDeferred } from './gc-pacing';
+import { GcDeferred, GcPacer, pacedGcDatabase } from './gc-pacing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { testDatabase, memoryBucket } from './test-db';
 vi.mock('./compression', async () => (await import('./test-db')).fakeCompression());
@@ -392,3 +392,47 @@ it.each(['missing', 'recovered', 'transient', 'legacy'])(
 		if (!confirmed) expect(f.sqlite.prepare('SELECT * FROM broken_reference').all()).toEqual([]);
 	}
 );
+
+it('does not leak pending.inFlight when gcWorkUnit yields on budget before purgePlan', async () => {
+	const f = fixture();
+	await f.observe();
+	f.age();
+	const progress: BrokenGcProgress = {};
+	await expect(
+		runBrokenClosureGc(f.env, f.ctx, {
+			cacheId: 1,
+			progress,
+			checkpoint: async () => {
+				if (progress.pending) throw new GcDeferred(Date.now() + 60_000, 'budget');
+			}
+		})
+	).rejects.toBeInstanceOf(GcDeferred);
+	expect(progress.pending?.queue).toEqual([[hash(99)]]);
+
+	// Exhaust the SQL budget during readPurgeUpstreams so gcWorkUnit throws 'budget'
+	// at its entry gate before purgePlan starts.
+	const pacer = new GcPacer(true, Date.now() + 60_000);
+	const pacedDb = pacedGcDatabase(f.db, pacer);
+	const origPrepare = f.db.prepare.bind(f.db);
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = origPrepare(sql);
+		if (sql.includes('FROM upstream')) {
+			const runAll = stmt.all.bind(stmt);
+			stmt.all = (async () => {
+				const res = await runAll();
+				res.meta = { ...res.meta, duration: 2_000 };
+				return res;
+			}) as typeof stmt.all;
+		}
+		return stmt;
+	});
+	await expect(
+		runBrokenClosureGc({ ...f.env, ATTIC_DB: pacedDb }, f.ctx, {
+			cacheId: 1,
+			progress,
+			checkpoint: async () => {}
+		})
+	).rejects.toBeInstanceOf(GcDeferred);
+	expect(progress.pending?.inFlight).toBeFalsy();
+	expect(progress.pending?.queue).toEqual([[hash(99)]]);
+});

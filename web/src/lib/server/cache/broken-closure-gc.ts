@@ -4,7 +4,7 @@ import { dbAll, dbBatch, dbFirst, dbRun } from './db';
 import { checkReferences, uncoveredReferences } from './closure-repair';
 import { applyPurge, purgePlan, readPurgeUpstreams } from './closure-purge';
 import type { ExecutionContext } from './platform';
-import { gcWorkUnit, isGcInterrupt } from './gc-pacing';
+import { GcDeferred, gcWorkUnit, isGcInterrupt, isGcResourceError } from './gc-pacing';
 
 type Env = App.Platform['env'];
 type State = {
@@ -57,6 +57,7 @@ export async function runBrokenClosureGc(
 	}
 ) {
 	let stats = emptyStats();
+	if (scan?.progress?.pending) scan.progress.pending.inFlight = false;
 	const db = env.ATTIC_DB;
 	const cache = await dbFirst<{ id: number; name: string; days: number }>(
 		db
@@ -271,10 +272,10 @@ export async function runBrokenClosureGc(
 			// Selection, fresh atomic validation/apply and cursor commit form one
 			// unit. Every completed plan (even a protected/oversized one) advances
 			// before a budget yield; failed graph queries cannot loop all night.
-			// Track inFlight so a post-purge checkpoint overload never skips the
-			// next unattempted queue entry.
-			pending.inFlight = true;
+			// Set inFlight only after gcWorkUnit's pacing gate passes so a budget
+			// yield or post-purge checkpoint overload never skips an unattempted entry.
 			await gcWorkUnit(db, async () => {
+				pending!.inFlight = true;
 				const plan = await purgePlan(db, cache.id, references, 0, cache.days);
 				purgeAfter = references[0];
 				if (plan.next_cursor !== null || plan.objects.length > pending!.remaining) {
@@ -322,6 +323,9 @@ export async function runBrokenClosureGc(
 		}
 		stats.automatic_purge_deferred += queue.length;
 	} catch (error) {
+		const resourceError =
+			(error instanceof GcDeferred && error.reason === 'resources') || isGcResourceError(error);
+		if (!resourceError && scan?.progress?.pending) scan.progress.pending.inFlight = false;
 		if (isGcInterrupt(error)) throw error;
 		stats.automatic_purge_errors++;
 		console.warn('gc: automatic broken-closure pass failed', { cache: cache.name, error });

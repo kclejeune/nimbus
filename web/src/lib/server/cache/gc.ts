@@ -44,7 +44,8 @@ import {
 	gcResourceDelayMs,
 	gcCheckpoint,
 	gcCheckDeadline,
-	gcRemainingWriteBudget
+	gcRemainingWriteBudget,
+	gcYieldWrites
 } from './gc-pacing';
 
 type Env = App.Platform['env'];
@@ -1478,6 +1479,7 @@ async function reapUnreachable(
 			return;
 		}
 		progress.retentionWork = { cacheId, retentionPeriod, cutoff, afterId };
+		if (truncated) gcYieldWrites(db);
 		await checkpoint();
 	}
 }
@@ -1631,7 +1633,7 @@ async function deleteObjects(
 					FROM json_each(?5) j CROSS JOIN object o ON o.id=json_extract(j.value,'$.id')
 					WHERE o.cache_id=?2
 				), closure AS MATERIALIZED (
-					SELECT json_extract(j.value,'$.id') AS id, j.value AS snapshot
+					SELECT CAST(json_extract(j.value,'$.id') AS INTEGER) AS id, j.value AS snapshot
 					FROM json_each(?8) j
 				), unsynced_refs(ref_hash) AS MATERIALIZED (
 					SELECT DISTINCT substr(ref.value,1,32)
@@ -1652,7 +1654,7 @@ async function deleteObjects(
 						AND NOT (
 							(?6 <> 'size' AND p.detached_at IS NULL AND
 								(?7 IS NULL OR p.created_at >= ?7 OR (p.last_accessed_at IS NOT NULL AND p.last_accessed_at >= ?7)))
-							OR (?6 = 'size' AND p.detached_at IS NULL AND NOT EXISTS (SELECT 1 FROM closure cl WHERE cl.id=p.id))
+							OR (?6 = 'size' AND p.detached_at IS NULL AND p.id NOT IN (SELECT id FROM closure))
 						)
 				), direct_anchor(id) AS (
 					SELECT o.id
@@ -1681,7 +1683,7 @@ async function deleteObjects(
 							WHERE r.child_id=o.id AND p.cache_id=?2 AND p.detached_at IS NULL
 							AND (
 								(?6 <> 'size' AND (?7 IS NULL OR p.created_at >= ?7 OR (p.last_accessed_at IS NOT NULL AND p.last_accessed_at >= ?7)))
-								OR (?6 = 'size' AND NOT EXISTS (SELECT 1 FROM closure cl2 WHERE cl2.id=p.id))
+								OR (?6 = 'size' AND p.id NOT IN (SELECT id FROM closure))
 							)
 						)
 				), protected(id) AS (

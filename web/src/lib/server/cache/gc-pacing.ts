@@ -83,6 +83,23 @@ export class GcPacer {
 		return Math.max(0, GC_WRITE_BUDGET_ROWS - written);
 	}
 
+	/** Yield when a deletion batch was intentionally truncated to stay within the
+	 * remaining 10s write window, rather than looping on tiny stub pages just to
+	 * cross GC_WRITE_BUDGET_ROWS. */
+	yieldWrites(): void {
+		if (!this.background) return;
+		const now = Date.now();
+		this.recent = this.recent.filter((s) => s.at + GC_WINDOW_MS > now);
+		const oldestWrite = this.recent.find((s) => s.written > 0);
+		const until = Math.max(this.resumeAt, oldestWrite ? oldestWrite.at + GC_WINDOW_MS : now);
+		if (until > now) {
+			this.deferred = new GcDeferred(until, 'budget', [
+				...new Set<GcBudget>([...this.budgets, 'writes'])
+			]);
+			throw this.deferred;
+		}
+	}
+
 	check(): void {
 		if (this.deferred) throw this.deferred;
 	}
@@ -221,4 +238,8 @@ export function gcCheckDeadline(db: D1Database): void {
 
 export function gcRemainingWriteBudget(db: D1Database): number {
 	return pacers.get(db)?.remainingWriteBudget() ?? GC_WRITE_BUDGET_ROWS;
+}
+
+export function gcYieldWrites(db: D1Database): void {
+	pacers.get(db)?.yieldWrites();
 }

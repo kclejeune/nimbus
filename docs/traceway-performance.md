@@ -326,7 +326,9 @@ credentials and personal identifiers are omitted. Refusal and cache policy are
 unchanged.
 
 For sampled root narinfo requests, group `nimbus.latency` by `edge`,
-`narinfo.mode`, `narinfo.source` and `narinfo.path`. Mode reflects the presence
+`narinfo.edge`, `narinfo.mode`, `narinfo.source` and `narinfo.path` (on root 404
+misses the top-level `edge` is `NONE` while `narinfo.edge` retains the discarded
+upstream or envelope cache status). Mode reflects the presence
 of credentials. Compare `ageSec` on the selected response with `envelopeAgeSec`
 and `bodyAgeSec` from the combined lookup when available. A standalone result
 with envelope ages means the gateway discarded the combined body. These fields

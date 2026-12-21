@@ -125,7 +125,7 @@ it.each([0, 4])(
 				budgets: ['writes']
 			})
 		);
-		for (let i = 0; f.job() && i < 10; i++) {
+		for (let i = 0; f.job() && i < 25; i++) {
 			vi.advanceTimersByTime(60_000);
 			await continueScheduledGc(f.env);
 		}
@@ -1586,4 +1586,108 @@ it('recovers deletion accounting when dbBatch retries after an ambiguous commit'
 	expect(lost).toBe(true);
 	expect(f.count('object')).toBe(0);
 	expect(stats.expired_objects_reaped).toBe(2);
+});
+
+it('uses indexed closure lookups in deleteObjects during size eviction (no full closure scans)', async () => {
+	const f = fixture(3);
+	const now = new Date().toISOString();
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL, retention_max_bytes=50 WHERE id=1');
+	f.sqlite.exec("UPDATE object SET created_at='" + now + "'");
+	f.sqlite.exec(
+		"INSERT INTO chunk(id,state,chunk_hash,chunk_size,file_size,remote_file,remote_file_id,created_at) VALUES(1,'V','ch1',100,100,'{}','k1','2026-01-01')"
+	);
+	f.sqlite.exec('UPDATE nar SET file_size=100 WHERE id=1');
+	f.sqlite.exec("INSERT INTO chunkref(nar_id,seq,chunk_id,chunk_hash) VALUES(1,0,1,'ch1')");
+	let plan: string[] = [];
+	const prepare = f.db.prepare.bind(f.db);
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		if (sql.startsWith('INSERT OR IGNORE INTO path_purge')) {
+			plan = f.sqlite
+				.prepare('EXPLAIN QUERY PLAN ' + sql)
+				.all()
+				.map((r) => String(r.detail));
+		}
+		return prepare(sql);
+	});
+	await runGc(f.env, { integrityReport: false });
+	expect(plan.length).toBeGreaterThan(0);
+	expect(plan).toContainEqual(expect.stringContaining('SEARCH cl USING AUTOMATIC COVERING INDEX'));
+	expect(plan.some((d) => /^SCAN cl\b|^SCAN cl2\b/.test(d))).toBe(false);
+});
+
+it('yields after a write-budget-truncated retention batch instead of running stub pages', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-12-21T03:00:00Z'));
+	const f = fixture(65);
+	f.sqlite
+		.prepare('UPDATE object SET refs=?')
+		.run(
+			JSON.stringify(
+				Array.from({ length: 5 }, (_, i) => String(100 + i).padStart(32, '0') + '-missing')
+			)
+		);
+	// Pre-sync refs and start at Phase 4 (retention) so the write window is clean.
+	await runGc(f.env, { integrityReport: false, dryRun: true });
+	f.sqlite.exec(
+		`INSERT OR REPLACE INTO server_config(key,value) VALUES('gc_job', '${JSON.stringify({
+			phase: 4,
+			cacheAfter: 0,
+			stats: {
+				advisory_phases_deferred: 0,
+				abandoned_caches_reaped: 0,
+				detached_objects_reaped: 0,
+				expired_objects_reaped: 0,
+				size_evicted_objects: 0,
+				global_evicted_objects: 0,
+				orphan_nars_reaped: 0,
+				orphan_chunks_reaped: 0,
+				pin_revisions_pruned: 0,
+				incomplete_closure_objects: 0,
+				integrity_refs_probed: 0,
+				refs_synced: 0,
+				automatic_refs_checked: 0,
+				automatic_refs_waiting: 0,
+				automatic_objects_removed: 0,
+				automatic_purge_deferred: 0,
+				automatic_purge_pending: 0,
+				automatic_purge_errors: 0,
+				narinfo_tags_purged: 0,
+				narinfo_tags_queued: 0,
+				narinfo_tags_failed: 0,
+				skipped_lock_held: 0
+			},
+			integrity: null,
+			nextAt: 0,
+			startedAt: '2026-12-21T03:00:00Z'
+		})}')`
+	);
+	// Simulate D1 reporting 900 rows_written (< 1000 budget) on each deletion batch:
+	// without gcYieldWrites, checkpoint() would not yield and the loop would run
+	// 1-object stub batches to cross 1000.
+	const origBatch = f.db.batch.bind(f.db);
+	vi.spyOn(f.db, 'batch').mockImplementation(async (stmts) => {
+		const res = await origBatch(stmts);
+		if (stmts.length === 5 && res[3]?.results?.length) {
+			res[3].meta = { ...res[3].meta, rows_written: 900 };
+		}
+		return res;
+	});
+	await continueScheduledGc(f.env);
+	// Exactly one 38-row batch committed before yielding; no 1-object stub pages.
+	expect(f.sqlite.prepare('SELECT removed FROM path_purge ORDER BY rowid').all()).toEqual([
+		{ removed: 38 }
+	]);
+	const job = f.job();
+	expect(job.phase).toBe(4);
+	expect(job.retentionWork?.afterId).toBe(38);
+	expect(job.nextAt).toBeGreaterThan(Date.now());
+
+	// Next slice after the 10s write window finishes the remaining 27 rows in one batch.
+	vi.advanceTimersByTime(11_000);
+	await continueScheduledGc(f.env);
+	expect(f.sqlite.prepare('SELECT removed FROM path_purge ORDER BY rowid').all()).toEqual([
+		{ removed: 38 },
+		{ removed: 27 }
+	]);
+	expect(f.count('object')).toBe(0);
 });
