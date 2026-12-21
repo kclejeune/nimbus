@@ -114,8 +114,9 @@
 		variant="outline"
 		size="sm"
 		disabled={sending || current?.state === 'running' || !caches.length}
-		>{sending ? 'Starting…' : 'Check dependencies'}</Button
 	>
+		{sending ? 'Starting…' : 'Check dependencies'}
+	</Button>
 </form>
 <p class="text-xs text-muted-foreground">
 	Checking never removes paths. Checks advance while this page is open; progress survives refreshes
@@ -168,9 +169,9 @@
 							<strong class="font-medium break-all">{cache.name}</strong>
 							<span class="text-xs text-muted-foreground">
 								{#if cache.missing || cache.unverified}
-									<span class="text-warning"
-										>{formatCount(cache.missing)} missing, {formatCount(cache.unverified)} unverified</span
-									>
+									<span class="text-warning">
+										{formatCount(cache.missing)} missing, {formatCount(cache.unverified)} unverified
+									</span>
 								{:else if complete}
 									No missing dependencies
 								{:else if active}
@@ -224,9 +225,9 @@
 				})}
 			>
 				<input type="hidden" name="id" value={current.id} />
-				<Button type="submit" variant="outline" size="sm"
-					>{current.state === 'paused' ? 'Resume check' : 'Pause check'}</Button
-				>
+				<Button type="submit" variant="outline" size="sm">
+					{current.state === 'paused' ? 'Resume check' : 'Pause check'}
+				</Button>
 			</form>
 		{/if}
 	</div>

@@ -81,8 +81,10 @@
 			aria-hidden="true"
 			class="flex items-center border-r border-input bg-subtle px-2 sm:px-2.5 {set
 				? 'font-medium text-foreground'
-				: 'text-muted-foreground'}">{label}</span
+				: 'text-muted-foreground'}"
 		>
+			{label}
+		</span>
 		<input
 			type="date"
 			aria-label="{label} from"
@@ -157,8 +159,10 @@
 				size="sm"
 				href={href(1, { ...NO_TOKEN_FILTERS, users: data.filters.users })}
 				data-sveltekit-noscroll
-				class="ml-auto">Clear filters</Button
+				class="ml-auto"
 			>
+				Clear filters
+			</Button>
 		{/if}
 	</div>
 

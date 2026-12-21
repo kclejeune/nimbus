@@ -56,9 +56,9 @@
 								<div class="flex items-center gap-2 text-sm">
 									<a href="/users/{member.id}" class="row-link">{member.name}</a>
 									{#if member.source === 'sso'}
-										<StatusBadge title="Membership synced from the SSO groups claim"
-											>Synced from SSO</StatusBadge
-										>
+										<StatusBadge title="Membership synced from the SSO groups claim">
+											Synced from SSO
+										</StatusBadge>
 									{/if}
 								</div>
 								<div class="truncate text-xs text-muted-foreground">{member.email}</div>

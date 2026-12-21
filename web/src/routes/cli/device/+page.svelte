@@ -76,8 +76,9 @@
 				<p role="alert" class="text-sm text-destructive">{form.error}</p>
 			{/if}
 
-			<Button type="submit" size="lg" class="w-full" disabled={!canApprove}>Authorize device</Button
-			>
+			<Button type="submit" size="lg" class="w-full" disabled={!canApprove}>
+				Authorize device
+			</Button>
 		</form>
 	{/if}
 </AuthShell>

@@ -64,9 +64,9 @@
 		</p>
 	{:else}
 		<p class="text-sm text-muted-foreground">
-			No sign-in method is configured. Set <code class="font-mono text-[0.8125rem]"
-				>OIDC_ISSUER</code
-			>
+			No sign-in method is configured. Set <code class="font-mono text-[0.8125rem]">
+				OIDC_ISSUER
+			</code>
 			or <code class="font-mono text-[0.8125rem]">CF_ACCESS_TEAM_DOMAIN</code> for this worker.
 		</p>
 	{/if}

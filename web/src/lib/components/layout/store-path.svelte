@@ -36,16 +36,20 @@
 	)}
 >
 	{#if parts.hash}
-		<span class="shrink-0 text-muted-foreground/70"
-			>{parts.hash.slice(0, 8)}{#if full}{parts.hash.slice(8)}{:else if wide}<span
-					class="hidden xl:inline">{parts.hash.slice(8)}</span
-				><span class="xl:hidden">…</span>{:else}…{/if}-</span
-		>
+		<span class="shrink-0 text-muted-foreground/70">
+			{parts.hash.slice(0, 8)}{#if full}{parts.hash.slice(8)}{:else if wide}<span
+					class="hidden xl:inline"
+				>
+					{parts.hash.slice(8)}
+				</span><span class="xl:hidden">…</span>{:else}…{/if}-
+		</span>
 	{/if}
 	<span
 		class={cn(
 			'truncate font-medium text-foreground',
 			href && 'underline-offset-4 group-hover/sp:text-primary group-hover/sp:underline'
-		)}>{parts.name}</span
+		)}
 	>
+		{parts.name}
+	</span>
 </svelte:element>

@@ -69,9 +69,9 @@
 						{#if showOwner}
 							<td class="whitespace-nowrap">
 								{#if t.owner}
-									<a href="/users/{t.owner.id}" class="row-link font-normal" title={t.owner.email}
-										>{displayName(t.owner)}</a
-									>
+									<a href="/users/{t.owner.id}" class="row-link font-normal" title={t.owner.email}>
+										{displayName(t.owner)}
+									</a>
 								{/if}
 							</td>
 						{/if}

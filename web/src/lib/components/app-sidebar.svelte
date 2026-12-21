@@ -67,9 +67,9 @@
 		{#each nav as group (group.label ?? '')}
 			<Sidebar.Group>
 				{#if group.label}
-					<Sidebar.GroupLabel class="text-[0.75rem] font-medium text-muted-foreground/80"
-						>{group.label}</Sidebar.GroupLabel
-					>
+					<Sidebar.GroupLabel class="text-[0.75rem] font-medium text-muted-foreground/80">
+						{group.label}
+					</Sidebar.GroupLabel>
 				{/if}
 				<Sidebar.GroupContent>
 					<Sidebar.Menu>

@@ -107,9 +107,9 @@
 		>
 			<div class="grid gap-4 sm:grid-cols-2">
 				<div class="space-y-2 sm:col-span-2">
-					<Label for="purge_broken_after_days"
-						>Automatically purge broken closures after (days)</Label
-					>
+					<Label for="purge_broken_after_days">
+						Automatically purge broken closures after (days)
+					</Label>
 					<Input
 						id="purge_broken_after_days"
 						name="purge_broken_after_days"
@@ -161,8 +161,10 @@
 				safe from upstream GC. Larger or unsupported NARs stay upstream until a client pushes them
 				here. Upstreams are server-wide{#if isAdmin}, managed in <a
 						href="/upstreams"
-						class="font-medium text-foreground underline-offset-4 hover:underline">Upstreams</a
-					>{/if}.
+						class="font-medium text-foreground underline-offset-4 hover:underline"
+					>
+						Upstreams
+					</a>{/if}.
 			{/snippet}
 			{#if data.upstreams.length > 0}
 				<ul class="divide-y">

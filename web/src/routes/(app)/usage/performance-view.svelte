@@ -263,9 +263,9 @@
 								<dt class="text-muted-foreground">{label}</dt>
 								<dd class="tabular-nums">
 									{formatCompact(n as number)}
-									<span class="ml-1.5 text-xs text-muted-foreground"
-										>{formatPct(ratio(n as number, narinfoTotal))}</span
-									>
+									<span class="ml-1.5 text-xs text-muted-foreground">
+										{formatPct(ratio(n as number, narinfoTotal))}
+									</span>
 								</dd>
 							</div>
 						{/each}
@@ -413,11 +413,11 @@
 							<td><StageBar stages={r.stages} total={r.meanMs} /></td>
 						</tr>
 					{:else}
-						<tr
-							><td colspan="9" class="py-8 text-center text-muted-foreground"
-								>No requests in this window.</td
-							></tr
-						>
+						<tr>
+							<td colspan="9" class="py-8 text-center text-muted-foreground">
+								No requests in this window.
+							</td>
+						</tr>
 					{/each}
 				</tbody>
 			</table>
