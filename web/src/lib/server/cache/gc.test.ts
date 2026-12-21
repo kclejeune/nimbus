@@ -1691,3 +1691,11 @@ it('yields after a write-budget-truncated retention batch instead of running stu
 	]);
 	expect(f.count('object')).toBe(0);
 });
+
+it('runs phase 7 closure integrity reads on a read replica session', async () => {
+	const f = fixture(2);
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL WHERE id=1');
+	const withSession = vi.spyOn(f.db, 'withSession');
+	await runGc(f.env, { integrityReport: true });
+	expect(withSession).toHaveBeenCalledWith('first-unconstrained');
+});

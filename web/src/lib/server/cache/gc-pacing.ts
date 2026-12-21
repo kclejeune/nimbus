@@ -4,7 +4,7 @@ import { isD1Overload, noteD1Overload } from './d1-pressure';
 
 /** Maintenance policy, not a D1 quota: leave headroom for foreground work. */
 export const GC_WINDOW_MS = 10_000;
-export const GC_SQL_BUDGET_MS = 1_000;
+export const GC_SQL_BUDGET_MS = 500;
 export const GC_WRITE_BUDGET_ROWS = 1_000;
 const RESOURCE_WINDOW_ERROR = /too many resources consumed within a 10 second window/i;
 const pacers = new WeakMap<D1Database, GcPacer>();
@@ -186,7 +186,7 @@ export function pacedGcDatabase(db: D1Database, pacer: GcPacer): D1Database {
 					return (items: D1PreparedStatement[]) =>
 						pacer.run(() => target.batch(items.map((s) => originals.get(s) ?? s)), items.length);
 				if (key === 'exec') return (sql: string) => pacer.run(() => target.exec(sql));
-				if (key === 'withSession')
+				if (key === 'withSession' && typeof target.withSession === 'function')
 					return (...args: Parameters<D1Database['withSession']>) =>
 						wrap(target.withSession(...args) as unknown as D1Database);
 				const value = Reflect.get(target, key);

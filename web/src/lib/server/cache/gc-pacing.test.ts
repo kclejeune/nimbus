@@ -2,11 +2,13 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
 	GcDeferred,
 	GcPacer,
+	GC_SQL_BUDGET_MS,
 	GC_WRITE_BUDGET_ROWS,
 	gcWorkUnit,
 	pacedGcDatabase
 } from './gc-pacing';
 import { testDatabase } from './test-db';
+import { readSession } from './db';
 
 beforeEach(() => {
 	vi.useFakeTimers();
@@ -162,13 +164,14 @@ it('paces before a reachability work unit, then defers the next unit', async () 
 
 it('retains recent work across a window boundary rather than resetting the whole budget', async () => {
 	const p = new GcPacer();
-	await p.run(async () => result(500));
+	const half = GC_SQL_BUDGET_MS / 2;
+	await p.run(async () => result(half));
 	vi.advanceTimersByTime(5_000);
-	await p.run(async () => result(500));
-	const third = p.run(async () => result(500));
+	await p.run(async () => result(half));
+	const third = p.run(async () => result(half));
 	await vi.advanceTimersByTimeAsync(5_000);
 	await third;
-	const fourth = vi.fn(async () => result(500));
+	const fourth = vi.fn(async () => result(half));
 	const pending = p.run(fourth);
 	await vi.advanceTimersByTimeAsync(4_999);
 	expect(fourth).not.toHaveBeenCalled();
@@ -194,4 +197,26 @@ it('stops new background queries at the slice deadline without a timer', async (
 	await expect(p.run(next)).rejects.toMatchObject({ reason: 'budget', budgets: ['deadline'] });
 	expect(next).not.toHaveBeenCalled();
 	expect(vi.getTimerCount()).toBe(0);
+});
+
+it('does not expose withSession on wrapped D1 sessions that lack it', async () => {
+	const f = testDatabase();
+	try {
+		// Real D1DatabaseSession objects expose prepare/batch, not withSession.
+		const sessionOnly = {
+			prepare: f.db.prepare.bind(f.db),
+			batch: f.db.batch.bind(f.db)
+		};
+		vi.spyOn(f.db, 'withSession').mockReturnValue(
+			sessionOnly as unknown as ReturnType<typeof f.db.withSession>
+		);
+		const p = new GcPacer();
+		const db = pacedGcDatabase(f.db, p);
+		const read = readSession(db);
+		expect((read as { withSession?: unknown }).withSession).toBeUndefined();
+		expect(await readSession(read).prepare('SELECT 1 AS n').first()).toEqual({ n: 1 });
+		expect(p.totals.statements).toBe(1);
+	} finally {
+		f.sqlite.close();
+	}
 });

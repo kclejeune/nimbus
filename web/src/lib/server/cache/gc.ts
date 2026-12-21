@@ -2210,6 +2210,10 @@ async function probeUncoveredRefs(
 	work: NonNullable<GcProgress['integrityWork']>,
 	checkpoint: () => Promise<void>
 ): Promise<void> {
+	// Advisory discovery reads tolerate replica lag (6h push grace) and stay
+	// paced through pacedGcDatabase.withSession; verdict/cursor writes stay on db.
+	// allLiveUpstreams opens its own read session via hedgedRead.
+	const read = readSession(db);
 	const upstreams = await allLiveUpstreams(db);
 	if (!upstreams.length) {
 		work.probed = true;
@@ -2217,7 +2221,7 @@ async function probeUncoveredRefs(
 		return;
 	}
 	if (work.probeAfter === undefined) {
-		const row = await db
+		const row = await read
 			.prepare('SELECT value FROM server_config WHERE key=?1')
 			.bind(INTEGRITY_PROBE_CURSOR)
 			.first<{ value: string }>();
@@ -2225,10 +2229,10 @@ async function probeUncoveredRefs(
 	}
 	while (!work.probed) {
 		await gcWorkUnit(db, async () => {
-			const window = await referenceWindow(db, work.probeAfter);
+			const window = await referenceWindow(read, work.probeAfter);
 			const remaining = INTEGRITY_PROBE_LIMIT - (work.probeCount ?? 0);
 			const { results } = window.end
-				? await db
+				? await read
 						.prepare(
 							`
     WITH candidates(ref_hash) AS (
@@ -2301,12 +2305,14 @@ async function closureIntegrityReport(
 				console.warn(`gc: integrity ref probe failed: ${e}`);
 				work.probed = true;
 			});
-		// Drive bounded pages by the object PK. EXISTS counts each parent once
+		// Drive bounded pages by the object PK on a read replica session (still
+		// paced via pacedGcDatabase.withSession). EXISTS counts each parent once
 		// and stops at its first uncovered edge, without DISTINCT over the whole
 		// reference graph or a second graph scan just to collect examples.
+		const read = readSession(db);
 		while (true) {
 			const { results } = await gcWorkUnit(db, () =>
-				db
+				read
 					.prepare(
 						`
 				SELECT o.id, o.store_path AS p,
