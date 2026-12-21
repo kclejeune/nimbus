@@ -607,3 +607,102 @@ it('correlates slow successful headers with the store invocation without changin
 	});
 	expect(event.requestId).toMatch(/^[0-9a-f-]{36}$/);
 });
+
+it('bounds nested loopbacks inside an outer deadline so recovery finishes before the outer timeout', async () => {
+	vi.useFakeTimers();
+	const fetch = vi.fn(() => new Promise<Response>(() => {}));
+	const direct = vi.fn(async () => new Response('recovered'));
+	const deadlineAt = performance.now() + STORE_NARINFO_HEADER_TIMEOUT_MS - 500; // 7500 ms
+	const pending = readStoreMetadata(
+		context(fetch),
+		new Request('https://cache.test/_proxy_upstream/hash.narinfo'),
+		direct,
+		(r) => r.text(),
+		undefined,
+		{ deadlineAt }
+	);
+	// Default nested reserve is 1500 ms -> header timeout is 6000 ms (not 10000 ms).
+	await vi.advanceTimersByTimeAsync(5_999);
+	expect(direct).not.toHaveBeenCalled();
+	await vi.advanceTimersByTimeAsync(1);
+	const result = await pending;
+	expect(result.value).toBe('recovered');
+	expect(direct).toHaveBeenCalledOnce();
+	expect(fetch).toHaveBeenCalledOnce();
+});
+
+it('skips duplicate recovery when a nested loopback exhausts its outer deadline', async () => {
+	vi.useFakeTimers();
+	const fetch = vi.fn(() => new Promise<Response>(() => {}));
+	const direct = vi.fn(async () => new Response('late-recovery'));
+	// Only 1000 ms left -> full budget goes to the loopback, leaving 0 ms for recovery.
+	const deadlineAt = performance.now() + 1_000;
+	const pending = expect(
+		readStoreMetadata(
+			context(fetch),
+			new Request('https://cache.test/_proxy_upstream/hash.narinfo'),
+			direct,
+			(r) => r.text(),
+			undefined,
+			{ deadlineAt }
+		)
+	).rejects.toBeInstanceOf(AdmissionError);
+	await vi.advanceTimersByTimeAsync(1_000);
+	await pending;
+	expect(direct).not.toHaveBeenCalled();
+});
+
+it('bounds nested metadata body consumption to the remaining deadline', async () => {
+	vi.useFakeTimers();
+	const cancel = vi.fn();
+	const stalledBody = new ReadableStream<Uint8Array>({ cancel }, { highWaterMark: 0 });
+	const fetch = vi.fn(async () => new Response(stalledBody));
+	const direct = vi.fn(async () => new Response('recovered'));
+	const deadlineAt = performance.now() + 2_000;
+	const pending = expect(
+		readStoreMetadata(
+			context(fetch),
+			new Request('https://cache.test/_proxy_upstream/hash.narinfo'),
+			direct,
+			(r) => r.text(),
+			undefined,
+			{ deadlineAt }
+		)
+	).rejects.toBeInstanceOf(AdmissionError);
+	// Fails at the 2 s deadline instead of waiting 15 s for STORE_BODY_IDLE_TIMEOUT_MS.
+	await vi.advanceTimersByTimeAsync(2_000);
+	await pending;
+	expect(cancel).toHaveBeenCalledOnce();
+	expect(direct).not.toHaveBeenCalled();
+});
+
+it('bounds slow nested direct recovery and bypass calls to the remaining deadline', async () => {
+	vi.useFakeTimers();
+	// Slow direct recovery after a header timeout
+	const fetch = vi.fn(() => new Promise<Response>(() => {}));
+	const slowDirect = vi.fn(() => new Promise<Response>(() => {}));
+	const deadlineAt = performance.now() + 3_000;
+	const pending = expect(
+		readStoreMetadata(
+			context(fetch),
+			new Request('https://cache.test/_proxy_upstream/hash.narinfo'),
+			slowDirect,
+			(r) => r.text(),
+			undefined,
+			{ deadlineAt }
+		)
+	).rejects.toBeInstanceOf(AdmissionError);
+	// Header timeout fires at 1500 ms (3000 - 1500 reserve), starting slowDirect;
+	// direct recovery is cut off at the 3000 ms deadline.
+	await vi.advanceTimersByTimeAsync(1_500);
+	expect(slowDirect).toHaveBeenCalledOnce();
+	await vi.advanceTimersByTimeAsync(1_500);
+	await pending;
+
+	// Bypass path with an already-expired deadline fails before invoking direct().
+	const bypassDirect = vi.fn(async () => new Response('should-not-run'));
+	await expect(
+		readViaStore(undefined, request(), bypassDirect, { deadlineAt: performance.now() - 1 })
+	).rejects.toBeInstanceOf(AdmissionError);
+	expect(bypassDirect).not.toHaveBeenCalled();
+});

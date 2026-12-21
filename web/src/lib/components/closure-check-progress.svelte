@@ -145,6 +145,7 @@
 				{@const complete = cache.state === 'complete'}
 				{@const active = !complete && index === current.index}
 				{@const running = active && current.state === 'running'}
+				{@const scanned = cache.scanned ? ` · ${formatCount(cache.scanned)} scanned` : ''}
 				<li
 					class={'flex flex-wrap items-center gap-3 rounded-md border px-3 py-3' +
 						(active ? ' bg-primary/5' : '')}
@@ -171,11 +172,15 @@
 								{#if cache.missing || cache.unverified}
 									<span class="text-warning">
 										{formatCount(cache.missing)} missing, {formatCount(cache.unverified)} unverified
-									</span>
+									</span>{scanned}
 								{:else if complete}
-									No missing dependencies
+									No missing dependencies{scanned}
 								{:else if active}
-									{current.state === 'paused' ? 'Paused · progress saved' : 'Checking references'}
+									{current.state === 'paused'
+										? 'Paused · progress saved'
+										: 'Checking references'}{scanned}{#if scanned && cache.checked}, {formatCount(
+											cache.checked
+										)} checked{/if}
 								{/if}
 							</span>
 						</div>

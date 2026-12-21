@@ -4,7 +4,7 @@ import { dbAll, dbBatch, dbFirst, dbRun } from './db';
 import { checkReferences, uncoveredReferences } from './closure-repair';
 import { applyPurge, purgePlan, readPurgeUpstreams } from './closure-purge';
 import type { ExecutionContext } from './platform';
-import { GcDeferred, gcWorkUnit } from './gc-pacing';
+import { GcDeferred, gcWorkUnit, isGcInterrupt } from './gc-pacing';
 
 type Env = App.Platform['env'];
 type State = {
@@ -26,6 +26,7 @@ export interface BrokenGcProgress {
 		queue: string[][];
 		plans: number;
 		remaining: number;
+		inFlight?: boolean;
 		stats: ReturnType<typeof emptyStats>;
 	};
 }
@@ -216,6 +217,9 @@ export async function runBrokenClosureGc(
 			// Selection, fresh atomic validation/apply and cursor commit form one
 			// unit. Every completed plan (even a protected/oversized one) advances
 			// before a budget yield; failed graph queries cannot loop all night.
+			// Track inFlight so a post-purge checkpoint overload never skips the
+			// next unattempted queue entry.
+			pending.inFlight = true;
 			await gcWorkUnit(db, async () => {
 				const plan = await purgePlan(db, cache.id, references, 0, cache.days);
 				purgeAfter = references[0];
@@ -257,13 +261,14 @@ export async function runBrokenClosureGc(
 						.bind(cache.id, purgeAfter, cache.days, config)
 				);
 			});
+			pending.inFlight = false;
 			queue.shift();
 			pending.plans++;
 			await scan?.checkpoint(cache.id, true);
 		}
 		stats.automatic_purge_deferred += queue.length;
 	} catch (error) {
-		if (error instanceof GcDeferred) throw error;
+		if (isGcInterrupt(error)) throw error;
 		stats.automatic_purge_errors++;
 		console.warn('gc: automatic broken-closure pass failed', { cache: cache.name, error });
 	}

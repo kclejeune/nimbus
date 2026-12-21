@@ -1213,7 +1213,11 @@ async function handleV1(
 			return errorResponse(400, 'Invalid reference cursor');
 		}
 		const upstreams = await upstreamsForCache(read, cache, ctx);
-		return jsonResponse(await uncoveredReferences(read, cache.id, upstreams, after));
+		return jsonResponse(
+			await uncoveredReferences(read, cache.id, upstreams, after, undefined, {
+				preferCacheLocal: true
+			})
+		);
 	}
 
 	// Every write below except uploads (own budgets), so new routes are covered.

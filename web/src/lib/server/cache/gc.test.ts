@@ -313,7 +313,7 @@ it('checkpoints a completed cache before yielding and skips its graph on resume'
 	const prepare = f.db.prepare.bind(f.db);
 	const spy = vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
 		const stmt = prepare(sql);
-		if (sql.startsWith('WITH RECURSIVE keep(id)') && sql.includes('o.id > ?3')) {
+		if (sql.startsWith('WITH RECURSIVE candidate(id)') && sql.includes('o.id > ?3')) {
 			const all = stmt.all.bind(stmt);
 			stmt.all = async <T>() => {
 				const r = await all<T>();
@@ -336,7 +336,7 @@ it('checkpoints a completed cache before yielding and skips its graph on resume'
 	expect(f.job()).toBeNull();
 	// Cache 1 is not re-visited, and the empty second cache skips the recursive
 	// closure CTE entirely after its candidate pre-check.
-	expect(queries.filter((q) => q.startsWith('WITH RECURSIVE keep(id)'))).toHaveLength(0);
+	expect(queries.filter((q) => q.startsWith('WITH RECURSIVE candidate(id)'))).toHaveLength(0);
 	expect(
 		queries.filter((q) => q.includes('COALESCE(last_accessed_at, created_at) < ?2'))
 	).toHaveLength(1);
@@ -421,7 +421,7 @@ it('checkpoints 200 expensive roots across slices and eventually runs ANALYZE', 
 	expect(
 		f.sqlite.prepare('SELECT COUNT(*) AS n FROM gc_root WHERE stats_at IS NOT NULL').get()!.n
 	).toBe(200);
-	expect(analyze).toHaveBeenCalledWith('ANALYZE');
+	expect(analyze).toHaveBeenCalledWith('PRAGMA optimize');
 });
 
 it('checkpoints roots on the slice deadline even when SQL accounting is cheap', async () => {
@@ -512,7 +512,7 @@ it('makes progress after a slow graph query and refreshes new references before 
 	const prepare = f.db.prepare.bind(f.db);
 	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
 		const stmt = prepare(sql);
-		if (sql.startsWith('WITH RECURSIVE keep(id)') && sql.includes('o.id > ?3')) {
+		if (sql.startsWith('WITH RECURSIVE candidate(id)') && sql.includes('o.id > ?3')) {
 			const all = stmt.all.bind(stmt);
 			stmt.all = async <T>() => {
 				const r = await all<T>();
@@ -634,7 +634,7 @@ it('checkpoints integrity probes and bounded report pages without repeating comp
 	expect(summary.integrity.incompleteObjects).toBe(600);
 	expect(summary.integrity.examples).toHaveLength(20);
 	expect(summary.integrity.examples[0]).toContain('00000000000000000000000000000001');
-	expect(analyze).toHaveBeenCalledWith('ANALYZE');
+	expect(analyze).toHaveBeenCalledWith('PRAGMA optimize');
 });
 
 it('skips abandoned-cache deletion scans when no cache is eligible', async () => {
@@ -794,7 +794,7 @@ it('defers a repeatedly resource-limited integrity phase and still reaches ANALY
 	await continueScheduledGc(f.env);
 	expect(f.job()).toBeNull();
 	expect(failures).toBe(3);
-	expect(analyze).toHaveBeenCalledWith('ANALYZE');
+	expect(analyze).toHaveBeenCalledWith('PRAGMA optimize');
 	const summary = JSON.parse(
 		String(f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_last_run'").get()!.value)
 	);
@@ -872,7 +872,7 @@ it('keeps committed purge progress and stops retrying a later resource-limited p
 		advisory_phases_deferred: 1,
 		automatic_purge_deferred: 3
 	});
-	expect(analyze).toHaveBeenCalledWith('ANALYZE');
+	expect(analyze).toHaveBeenCalledWith('PRAGMA optimize');
 });
 
 it('queues one resumable instance-wide operation and persists its completion', async () => {
@@ -1003,4 +1003,320 @@ it('preserves the existing checkpoint and releases its lock if reloading after a
 	expect(
 		f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_lock'").get()
 	).toBeUndefined();
+});
+
+it('skips the retention closure CTE when only live-referenced detached objects exist', async () => {
+	const f = fixture(0);
+	const fresh = new Date().toISOString();
+	const old = new Date(Date.now() - 30 * 86400_000).toISOString();
+	const h = (n: number) => String(n).padStart(32, '0');
+	// Object 1 is fresh attached and references detached object 2.
+	f.sqlite
+		.prepare(
+			'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,refs,created_at,detached_at) VALUES(?,?,?,?,?,?,?,?)'
+		)
+		.run(
+			1,
+			1,
+			1,
+			h(1),
+			`/nix/store/${h(1)}-fresh`,
+			JSON.stringify([`${h(2)}-detached`]),
+			fresh,
+			null
+		);
+	f.sqlite
+		.prepare(
+			'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,refs,created_at,detached_at) VALUES(?,?,?,?,?,?,?,?)'
+		)
+		.run(2, 1, 1, h(2), `/nix/store/${h(2)}-detached`, '[]', old, old);
+	const queries: string[] = [];
+	const prepare = f.db.prepare.bind(f.db);
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		queries.push(sql);
+		return prepare(sql);
+	});
+	const stats = await runGc(f.env, { integrityReport: false });
+	expect(stats.detached_objects_reaped).toBe(0);
+	expect(stats.expired_objects_reaped).toBe(0);
+	expect(f.count('object')).toBe(2);
+	expect(queries.filter((q) => q.startsWith('WITH RECURSIVE candidate(id)'))).toHaveLength(0);
+});
+
+it('candidate-subgraph retention handles cycles, detached chains, and gc_roots accurately', async () => {
+	const f = fixture(0);
+	const fresh = new Date().toISOString();
+	const old = new Date(Date.now() - 30 * 86400_000).toISOString();
+	const h = (n: number) => String(n).padStart(32, '0');
+	const add = (id: number, refs: number[], createdAt: string, detachedAt: string | null = null) =>
+		f.sqlite
+			.prepare(
+				'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,refs,created_at,detached_at) VALUES(?,?,?,?,?,?,?,?)'
+			)
+			.run(
+				id,
+				1,
+				1,
+				h(id),
+				`/nix/store/${h(id)}-p`,
+				JSON.stringify(refs.map((r) => `${h(r)}-p`)),
+				createdAt,
+				detachedAt
+			);
+	// 1 (fresh) -> 2 (expired) -> 3 (detached) -> 2 (cycle anchored by fresh 1): all kept
+	add(1, [2], fresh);
+	add(2, [3], old);
+	add(3, [2], old, old);
+	// 4 (expired) <-> 5 (expired) unanchored cycle: both reaped
+	add(4, [5], old);
+	add(5, [4], old);
+	// 6 (expired, pinned via gc_root) -> 7 (detached): both kept
+	add(6, [7], old);
+	add(7, [], old, old);
+	f.sqlite
+		.prepare('INSERT INTO gc_root(cache_id,store_path_hash,created_at) VALUES(1,?,?)')
+		.run(h(6), old);
+	// 8 (expired) -> 9 (detached): both reaped (Phase 3 keeps 9 because 8 is attached; Phase 4 reaps both)
+	add(8, [9], old);
+	add(9, [], old, old);
+
+	const stats = await runGc(f.env, { integrityReport: false });
+	expect(stats.detached_objects_reaped).toBe(0);
+	expect(stats.expired_objects_reaped).toBe(4);
+	const remaining = f.sqlite
+		.prepare('SELECT id FROM object ORDER BY id')
+		.all()
+		.map((r) => Number(r.id));
+	expect(remaining).toEqual([1, 2, 3, 6, 7]);
+});
+
+it('cools down and releases gc_lock when checkpoint or lock release hits D1 resource overload', async () => {
+	vi.useFakeTimers();
+	vi.spyOn(Math, 'random').mockReturnValue(0);
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	vi.spyOn(console, 'log').mockImplementation(() => {});
+	const f = fixture(2);
+	await queueGc(f.env);
+	f.sqlite.exec("UPDATE server_config SET value=json_set(value,'$.phase',4) WHERE key='gc_job'");
+	const prepare = f.db.prepare.bind(f.db);
+	let saveFails = 0;
+	let releaseFails = 0;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes("VALUES('gc_job'") && saveFails === 0) {
+			const run = stmt.run.bind(stmt);
+			stmt.run = async <T>() => {
+				// Let the initial save at slice start succeed; overload the phase-end save.
+				if (f.count('object') === 0 && saveFails++ === 0) {
+					throw new Error(
+						'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+					);
+				}
+				return run<T>();
+			};
+		}
+		if (sql.includes("DELETE FROM server_config WHERE key = 'gc_lock'") && releaseFails === 0) {
+			const run = stmt.run.bind(stmt);
+			stmt.run = async <T>() => {
+				if (releaseFails++ === 0) {
+					throw new Error(
+						'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+					);
+				}
+				return run<T>();
+			};
+		}
+		return stmt;
+	});
+	const running = continueScheduledGc(f.env);
+	await vi.advanceTimersByTimeAsync(25_000);
+	await running;
+	expect(saveFails).toBe(1);
+	expect(
+		f.sqlite.prepare("SELECT value FROM server_config WHERE key='gc_lock'").get()
+	).toBeUndefined();
+});
+
+it('advances cacheAfter on dry-run detached pass so resumed slices do not double-count', async () => {
+	vi.useFakeTimers();
+	vi.spyOn(console, 'log').mockImplementation(() => {});
+	const f = fixture(0);
+	const old = new Date(Date.now() - 30 * 86400_000).toISOString();
+	const h = (n: number) => String(n).padStart(32, '0');
+	f.sqlite
+		.prepare("INSERT INTO cache(id,name,keypair,created_at) VALUES(2,'second','k',?)")
+		.run(old);
+	f.sqlite
+		.prepare(
+			'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,created_at,detached_at) VALUES(1,1,1,?,?,?,?),(2,2,1,?,?,?,?)'
+		)
+		.run(h(1), `/nix/store/${h(1)}-a`, old, old, h(2), `/nix/store/${h(2)}-b`, old, old);
+	await queueGc(f.env, true);
+	f.sqlite.exec("UPDATE server_config SET value=json_set(value,'$.phase',3) WHERE key='gc_job'");
+	const prepare = f.db.prepare.bind(f.db);
+	let calls = 0;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes('o.detached_at IS NOT NULL') && sql.includes('NOT IN (SELECT id FROM keep)')) {
+			const all = stmt.all.bind(stmt);
+			stmt.all = async <T>() => {
+				const r = await all<T>();
+				if (++calls === 1) r.meta.duration = 1_100;
+				return r;
+			};
+		}
+		return stmt;
+	});
+	await continueScheduledGc(f.env);
+	expect(f.job()).toMatchObject({ phase: 3, cacheAfter: 1, stats: { detached_objects_reaped: 1 } });
+	vi.advanceTimersByTime(60_000);
+	await continueScheduledGc(f.env);
+	expect(f.job()).toBeNull();
+	expect(await readGcOperation(f.db)).toMatchObject({
+		state: 'complete',
+		dryRun: true,
+		stats: { detached_objects_reaped: 2 }
+	});
+});
+
+it('defers a repeatedly resource-limited PRAGMA optimize phase and completes the job', async () => {
+	vi.useFakeTimers();
+	vi.spyOn(Math, 'random').mockReturnValue(0);
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	vi.spyOn(console, 'log').mockImplementation(() => {});
+	const f = fixture(0);
+	await queueGc(f.env);
+	f.sqlite.exec("UPDATE server_config SET value=json_set(value,'$.phase',15) WHERE key='gc_job'");
+	const exec = vi
+		.spyOn(f.db, 'exec')
+		.mockRejectedValue(
+			new Error(
+				'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+			)
+		);
+	for (let i = 0; i < 3; i++) {
+		const running = continueScheduledGc(f.env);
+		await vi.advanceTimersByTimeAsync(15_000);
+		await running;
+		vi.advanceTimersByTime(60_000);
+	}
+	expect(f.job()).toMatchObject({ phase: 16, stats: { advisory_phases_deferred: 1 } });
+	await continueScheduledGc(f.env);
+	expect(f.job()).toBeNull();
+	expect(exec).toHaveBeenCalledTimes(3);
+	expect(exec).toHaveBeenCalledWith('PRAGMA optimize');
+	expect(await readGcOperation(f.db)).toMatchObject({ state: 'complete' });
+});
+
+it('invalidates resumed retention work when cache retention_period increases between slices', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-11-20T12:00:00Z'));
+	const f = fixture(0);
+	const daysAgo = (d: number) => new Date(Date.now() - d * 86400_000).toISOString();
+	const h = (n: number) => String(n).padStart(32, '0');
+	f.sqlite.exec('UPDATE cache SET retention_period = 7 WHERE id = 1');
+	// 120 objects, all 10 days old (expired under 7d, fresh under 30d).
+	const insert = f.sqlite.prepare(
+		'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,created_at) VALUES(?,1,1,?,?,?)'
+	);
+	for (let i = 1; i <= 120; i++) insert.run(i, h(i), `/nix/store/${h(i)}-p`, daysAgo(10));
+	await queueGc(f.env);
+	f.sqlite.exec("UPDATE server_config SET value=json_set(value,'$.phase',4) WHERE key='gc_job'");
+	const batch = f.db.batch.bind(f.db);
+	const spy = vi.spyOn(f.db, 'batch').mockImplementation(async (stmts) => {
+		const rows = await batch(stmts);
+		if (f.count('object') === 21) for (const r of rows) r.meta.rows_written = 1_500;
+		return rows;
+	});
+	await continueScheduledGc(f.env);
+	expect(f.job()).toMatchObject({
+		phase: 4,
+		retentionWork: { cacheId: 1, retentionPeriod: 7, afterId: 99 }
+	});
+	expect(f.count('object')).toBe(21);
+	spy.mockRestore();
+	// Admin raises retention to 30 days before the next slice resumes.
+	f.sqlite.exec('UPDATE cache SET retention_period = 30 WHERE id = 1');
+	vi.advanceTimersByTime(60_000);
+	await continueScheduledGc(f.env);
+	expect(f.job()).toBeNull();
+	// Remaining 21 objects (10 days old) must survive under the new 30-day policy.
+	expect(f.count('object')).toBe(21);
+});
+
+it('reaps a detached tail after yielding at exactly 99 expired attached objects', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-11-20T12:00:00Z'));
+	const f = fixture(0);
+	const old = new Date(Date.now() - 30 * 86400_000).toISOString();
+	const h = (n: number) => String(n).padStart(32, '0');
+	const insert = f.sqlite.prepare(
+		'INSERT INTO object(id,cache_id,nar_id,store_path_hash,store_path,refs,created_at,detached_at) VALUES(?,1,1,?,?,?,?,?)'
+	);
+	// 99 expired attached objects where object 1 references detached object 100.
+	insert.run(1, h(1), `/nix/store/${h(1)}-p`, JSON.stringify([`${h(100)}-detached`]), old, null);
+	for (let i = 2; i <= 99; i++) insert.run(i, h(i), `/nix/store/${h(i)}-p`, '[]', old, null);
+	insert.run(100, h(100), `/nix/store/${h(100)}-detached`, '[]', old, old);
+	const batch = f.db.batch.bind(f.db);
+	const spy = vi.spyOn(f.db, 'batch').mockImplementation(async (stmts) => {
+		const rows = await batch(stmts);
+		// Force a write-budget yield right after the 99-object deletion batch.
+		if (f.count('object') === 1) for (const r of rows) r.meta.rows_written = 1_500;
+		return rows;
+	});
+	await continueScheduledGc(f.env, undefined, true);
+	expect(f.job()).toMatchObject({ phase: 4, retentionWork: { cacheId: 1, afterId: 99 } });
+	expect(f.count('object')).toBe(1);
+	spy.mockRestore();
+	vi.advanceTimersByTime(60_000);
+	await continueScheduledGc(f.env);
+	expect(f.job()).toBeNull();
+	expect(f.count('object')).toBe(0);
+});
+
+it('does not skip the next broken-closure group when a post-purge checkpoint hits resource overload', async () => {
+	vi.useFakeTimers();
+	vi.spyOn(Math, 'random').mockReturnValue(0);
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	vi.spyOn(console, 'log').mockImplementation(() => {});
+	const f = fixture(2);
+	f.sqlite.exec('UPDATE cache SET retention_period=NULL,purge_broken_after_days=7');
+	for (let id = 1; id <= 2; id++)
+		f.sqlite
+			.prepare('UPDATE object SET refs=? WHERE id=?')
+			.run(JSON.stringify([String(100 + id).padStart(32, '0') + '-missing']), id);
+	await continueScheduledGc(f.env, undefined, true);
+	expect(f.job()).toBeNull();
+	f.sqlite
+		.prepare('UPDATE broken_reference SET first_missing_at=?')
+		.run(new Date(Date.now() - 8 * 86400_000).toISOString());
+	const prepare = f.db.prepare.bind(f.db);
+	let checkpointOverloaded = false;
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		const stmt = prepare(sql);
+		if (sql.includes("VALUES('gc_job'") && !checkpointOverloaded) {
+			const run = stmt.run.bind(stmt);
+			stmt.run = async <T>() => {
+				// Overload the forced checkpoint right after group 1 has been purged.
+				if (!checkpointOverloaded && f.count('object') === 1) {
+					checkpointOverloaded = true;
+					throw new Error(
+						'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+					);
+				}
+				return run<T>();
+			};
+		}
+		return stmt;
+	});
+	const running = continueScheduledGc(f.env, undefined, true);
+	await vi.advanceTimersByTimeAsync(15_000);
+	await running;
+	expect(checkpointOverloaded).toBe(true);
+	// Group 2 must still be queued, not skipped by the fairness cursor.
+	expect(f.job().brokenWork.pending.queue).toEqual([[String(102).padStart(32, '0')]]);
+	vi.advanceTimersByTime(60_000);
+	await continueScheduledGc(f.env);
+	expect(f.job()).toBeNull();
+	expect(f.count('object')).toBe(0);
 });

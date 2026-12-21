@@ -15,6 +15,57 @@ export const STORE_METADATA_HEADER_TIMEOUT_MS = 3_000;
 export const STORE_NARINFO_HEADER_TIMEOUT_MS = 8_000;
 export const STORE_BEST_EFFORT_TIMEOUT_MS = 1_000;
 export const STORE_BODY_IDLE_TIMEOUT_MS = 15_000;
+/** Time reserved after a nested header timeout for one uncached recovery. */
+const NESTED_RECOVERY_RESERVE_MS = 1_500;
+/** Below this much remaining time an uncached recovery cannot finish. */
+const MIN_RECOVERY_BUDGET_MS = 500;
+export interface StoreReadOptions {
+	/** Absolute performance.now() deadline propagated from an enclosing store
+	 * call so nested loopbacks never outlive their caller's timeout. */
+	deadlineAt?: number;
+}
+/** Deadline for loopbacks nested inside an enclosing store call whose own
+ * header timeout is `outerTimeoutMs`: stops one recovery budget short so the
+ * nested read recovers before the gateway times out the whole envelope. */
+export const nestedDeadlineAt = (outerTimeoutMs: number): number =>
+	performance.now() + outerTimeoutMs - MIN_RECOVERY_BUDGET_MS;
+const recoveryBudgetExhausted = (deadlineAt: number | undefined): boolean =>
+	deadlineAt !== undefined && deadlineAt - performance.now() < MIN_RECOVERY_BUDGET_MS;
+
+async function withDeadline<T>(
+	op: Promise<T>,
+	deadlineAt: number | undefined,
+	onTimeout?: () => void
+): Promise<T> {
+	if (deadlineAt === undefined) return op;
+	const remaining = deadlineAt - performance.now();
+	if (remaining <= 0) {
+		onTimeout?.();
+		void op.catch(() => {});
+		throw new AdmissionError('Cached store deadline exceeded; retry shortly', 2);
+	}
+	const result = await withinMs(op, remaining);
+	if (result === undefined) {
+		onTimeout?.();
+		void op.catch(() => {});
+		throw new AdmissionError('Cached store deadline exceeded; retry shortly', 2);
+	}
+	return result;
+}
+
+function directWithinDeadline(
+	direct: () => Promise<Response>,
+	deadlineAt: number | undefined
+): Promise<Response> {
+	if (deadlineAt === undefined) return direct();
+	if (deadlineAt - performance.now() <= 0) {
+		return Promise.reject(new AdmissionError('Cached store deadline exceeded; retry shortly', 2));
+	}
+	const pending = direct();
+	return withDeadline(pending, deadlineAt, () => {
+		void pending.then(cancelStoreBody, () => {});
+	});
+}
 const BODY_READ_BUFFER_BYTES = 128 * 1024;
 interface Recovery {
 	bypass: boolean;
@@ -67,7 +118,12 @@ function diagnostic(request: Request, phase: string, details: Record<string, unk
  * This cannot detect a stall between Cloudflare's edge and the client after
  * the Worker has already handed over all bytes.
  */
-export function guardBody(response: Response, request: Request, abort: AbortController): Response {
+export function guardBody(
+	response: Response,
+	request: Request,
+	abort: AbortController,
+	deadlineAt?: number
+): Response {
 	if (!response.body) return response;
 	const length = response.headers.get('Content-Length');
 	const expected =
@@ -175,10 +231,14 @@ export function guardBody(response: Response, request: Request, abort: AbortCont
 	// One watchdog follows the pending read. Updating a timestamp is much
 	// cheaper than creating and clearing a timer plus Promise.race for every
 	// network fragment. A pending downstream pull/write never counts as idle.
+	const idleBudgetMs = (now: number): number => {
+		const idleRemaining = STORE_BODY_IDLE_TIMEOUT_MS - (now - (readingSince ?? now));
+		return deadlineAt === undefined ? idleRemaining : Math.min(idleRemaining, deadlineAt - now);
+	};
 	const checkIdle = () => {
 		timer = undefined;
 		if (finished || readingSince === undefined) return;
-		const remaining = STORE_BODY_IDLE_TIMEOUT_MS - (performance.now() - readingSince);
+		const remaining = idleBudgetMs(performance.now());
 		if (remaining > 0) timer = setTimeout(checkIdle, remaining);
 		else fail(new AdmissionError('Cached response body stalled; retry shortly', 2), 'body_timeout');
 	};
@@ -195,7 +255,17 @@ export function guardBody(response: Response, request: Request, abort: AbortCont
 				maxDownstreamMs = Math.max(maxDownstreamMs, now - lastReadAt);
 				readingSince = now;
 				bodyPhase = 'read';
-				if (timer === undefined) timer = setTimeout(checkIdle, STORE_BODY_IDLE_TIMEOUT_MS);
+				if (timer === undefined) {
+					const budget = idleBudgetMs(now);
+					if (budget <= 0) {
+						fail(
+							new AdmissionError('Cached response body stalled; retry shortly', 2),
+							'body_timeout'
+						);
+						return;
+					}
+					timer = setTimeout(checkIdle, budget);
+				}
 				// read() often yields tiny network fragments even with a large
 				// BYOB buffer. Let the native reader assemble a bounded batch,
 				// avoiding a JS continuation and forwarding copy per fragment.
@@ -257,9 +327,10 @@ export function guardBody(response: Response, request: Request, abort: AbortCont
 export async function readViaStore(
 	ctx: ExecutionContext | undefined,
 	request: Request,
-	direct: () => Promise<Response>
+	direct: () => Promise<Response>,
+	options?: StoreReadOptions
 ): Promise<Response> {
-	return withStoreRecovery(() => readStore(ctx, request, direct));
+	return withStoreRecovery(() => readStore(ctx, request, direct, false, options));
 }
 
 /** Optional bookkeeping must not retry a failed loopback against D1. A local
@@ -276,19 +347,24 @@ async function readStore(
 	ctx: ExecutionContext | undefined,
 	request: Request,
 	direct: () => Promise<Response>,
-	bestEffort = false
+	bestEffort = false,
+	options?: StoreReadOptions
 ): Promise<Response> {
 	const store = ctx?.exports?.CachedStore;
 	const state = recovery.getStore()!;
+	const started = performance.now();
+	const deadlineAt = options?.deadlineAt;
+	if (!bestEffort && deadlineAt !== undefined && deadlineAt - started <= 0) {
+		throw new AdmissionError('Cached store deadline exceeded; retry shortly', 2);
+	}
 	if (bestEffort && state.bypass)
 		throw new AdmissionError('Best-effort store work deferred during recovery', 5);
-	if (!store || state.bypass) return direct();
+	if (!store || state.bypass) return directWithinDeadline(direct, deadlineAt);
 	const abort = new AbortController();
 	const signal = AbortSignal.any([request.signal, abort.signal]);
 	const internal = new Request(request, { signal });
 	const requestId = crypto.randomUUID();
 	internal.headers.set(STORE_REQUEST_ID_HEADER, requestId);
-	const started = performance.now();
 	const pending = store.fetch(internal);
 	const path = new URL(request.url).pathname;
 	let timeoutMs = bestEffort
@@ -300,6 +376,21 @@ async function readStore(
 				: /^\/_(?:meta|upstream_config|manifest)\//.test(path)
 					? STORE_METADATA_HEADER_TIMEOUT_MS
 					: STORE_HEADER_TIMEOUT_MS;
+	if (!bestEffort && deadlineAt !== undefined) {
+		const remaining = deadlineAt - started;
+		const nestedCap =
+			remaining > NESTED_RECOVERY_RESERVE_MS + MIN_RECOVERY_BUDGET_MS
+				? remaining - NESTED_RECOVERY_RESERVE_MS
+				: Math.max(1, remaining);
+		timeoutMs = Math.min(timeoutMs, nestedCap);
+	}
+	const maxTimeoutMs =
+		deadlineAt !== undefined
+			? Math.min(
+					STORE_HEADER_TIMEOUT_MS,
+					Math.max(timeoutMs, deadlineAt - started - MIN_RECOVERY_BUDGET_MS)
+				)
+			: STORE_HEADER_TIMEOUT_MS;
 	// Transport exceptions retain the caller's existing recovery policy (the
 	// combined narinfo route retries through separate cached metadata/body reads).
 	const response = await withSpan(ctx, 'store loopback headers', async (span) => {
@@ -308,15 +399,15 @@ async function readStore(
 			let result = await withinMs(pending, timeoutMs);
 			// Pressure observed while this call waited should not turn an early
 			// transport recovery into another D1 attempt during the same burst.
-			// Keep waiting on this call's original I/O, up to the old deadline.
+			// Keep waiting on this call's original I/O, up to the allowed deadline.
 			if (
 				!result &&
 				!bestEffort &&
-				timeoutMs < STORE_HEADER_TIMEOUT_MS &&
+				timeoutMs < maxTimeoutMs &&
 				!request.signal.aborted &&
 				d1OverloadDelay() > 0
 			) {
-				timeoutMs = STORE_HEADER_TIMEOUT_MS;
+				timeoutMs = maxTimeoutMs;
 				result = await withinMs(pending, Math.max(0, timeoutMs - (performance.now() - started)));
 			}
 			span?.setAttribute('http.response.status_code', result?.status ?? 0);
@@ -346,16 +437,21 @@ async function readStore(
 					age: response.headers.get('Age')
 				})
 			);
-		return bestEffort ? response : guardBody(response, request, abort);
+		return bestEffort ? response : guardBody(response, request, abort, deadlineAt);
 	}
 	if (request.signal.aborted) throw request.signal.reason;
 	const reason = response ? String(response.status) : 'header_timeout';
+	const deadlineExhausted = !bestEffort && recoveryBudgetExhausted(deadlineAt);
 	diagnostic(request, 'headers', {
 		reason,
 		requestId,
 		headerMs,
 		timeoutMs,
-		...(bestEffort ? { recovery: 'skipped' } : {})
+		...(bestEffort
+			? { recovery: 'skipped' }
+			: deadlineExhausted
+				? { recovery: 'deadline_exhausted' }
+				: {})
 	});
 	// Abort is best-effort: a transport that ignores the signal may still
 	// produce a response. Dispose that late body without awaiting it or adding
@@ -364,9 +460,11 @@ async function readStore(
 	cancelStoreBody(response);
 	if (!response) void pending.then(cancelStoreBody, () => {});
 	if (bestEffort) throw new AdmissionError('Best-effort store work deferred after failure', 5);
+	if (deadlineExhausted)
+		throw new AdmissionError('Cached store recovery budget exhausted; retry shortly', 2);
 	state.bypass = true;
 	countLoopbackFallback();
-	return direct();
+	return directWithinDeadline(direct, deadlineAt);
 }
 
 /** Metadata stays private until fully consumed, so a broken cached body can
@@ -377,14 +475,20 @@ export function readStoreMetadata<T>(
 	request: Request,
 	direct: () => Promise<Response>,
 	consume: (response: Response) => Promise<T>,
-	stale?: (response: Response) => boolean
+	stale?: (response: Response) => boolean,
+	options?: StoreReadOptions
 ): Promise<{ response: Response; value: T }> {
 	return withStoreRecovery(async () => {
-		const result = await readMetadataOnce(ctx, request, direct, consume);
+		const result = await readMetadataOnce(ctx, request, direct, consume, options);
 		// An expired edge entry must not hand its contents a new lifetime.
 		if (!stale?.(result.response)) return result;
-		const response = await direct();
-		return { response, value: await consume(response) };
+		const response = await directWithinDeadline(direct, options?.deadlineAt);
+		return {
+			response,
+			value: await withDeadline(consume(response), options?.deadlineAt, () =>
+				cancelStoreBody(response)
+			)
+		};
 	});
 }
 
@@ -392,20 +496,27 @@ async function readMetadataOnce<T>(
 	ctx: ExecutionContext | undefined,
 	request: Request,
 	direct: () => Promise<Response>,
-	consume: (response: Response) => Promise<T>
+	consume: (response: Response) => Promise<T>,
+	options?: StoreReadOptions
 ): Promise<{ response: Response; value: T }> {
 	let attemptedDirect = false;
 	let refused = false;
 	const uncached = () => {
 		attemptedDirect = true;
-		return direct();
+		return directWithinDeadline(direct, options?.deadlineAt);
 	};
 	try {
-		const response = await readViaStore(ctx, request, uncached);
+		const response = await readViaStore(ctx, request, uncached, options);
 		refused = !response.ok;
-		return { response, value: await consume(response) };
+		return {
+			response,
+			value: await withDeadline(consume(response), options?.deadlineAt, () =>
+				cancelStoreBody(response)
+			)
+		};
 	} catch (error) {
 		if (request.signal.aborted || attemptedDirect || refused) throw error;
+		if (recoveryBudgetExhausted(options?.deadlineAt)) throw error;
 		recovery.getStore()!.bypass = true;
 		countLoopbackFallback();
 		diagnostic(request, 'metadata', {
@@ -413,6 +524,11 @@ async function readMetadataOnce<T>(
 			error: error instanceof Error ? error.message : String(error)
 		});
 		const response = await uncached();
-		return { response, value: await consume(response) };
+		return {
+			response,
+			value: await withDeadline(consume(response), options?.deadlineAt, () =>
+				cancelStoreBody(response)
+			)
+		};
 	}
 }

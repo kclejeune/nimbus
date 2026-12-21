@@ -83,7 +83,9 @@ export async function inspectClosures(
 		Math.min(MAX_REFERENCES, options.pageLimit ?? MAX_REFERENCES),
 		Math.max(1, Math.floor(MAX_PROBES / Math.max(1, upstreams.length)))
 	);
-	const page = await uncoveredReferences(env.ATTIC_DB, cache.id, upstreams, after, pageSize);
+	const page = await uncoveredReferences(env.ATTIC_DB, cache.id, upstreams, after, pageSize, {
+		preferCacheLocal: true
+	});
 	const hashes = page.references.map((r) => r.hash);
 	const checked = await checkReferences(
 		env.ATTIC_DB,

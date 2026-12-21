@@ -13,6 +13,9 @@ export type GcBudget = 'sql' | 'writes' | 'deadline';
 export const isGcResourceError = (error: unknown): boolean =>
 	RESOURCE_WINDOW_ERROR.test(String(error)) || isD1Overload(error);
 
+/** Jittered wait for D1's resource window to clear. */
+export const gcResourceDelayMs = (): number => GC_WINDOW_MS + Math.random() * 5_000;
+
 export class GcDeferred extends Error {
 	constructor(
 		readonly until: number,
@@ -22,6 +25,11 @@ export class GcDeferred extends Error {
 		super(`GC deferred: ${reason}`);
 	}
 }
+
+/** Errors a pass's catch-and-warn must rethrow: the run yields/cools down
+ * rather than skipping the work as a per-item failure. */
+export const isGcInterrupt = (error: unknown): boolean =>
+	error instanceof GcDeferred || isGcResourceError(error);
 
 /** One invocation's accounting. No promises escape to another I/O context. */
 export class GcPacer {
@@ -125,7 +133,7 @@ export class GcPacer {
 			} catch (error) {
 				noteD1Overload(error);
 				if (isGcResourceError(error)) {
-					const delay = GC_WINDOW_MS + Math.random() * 5_000;
+					const delay = gcResourceDelayMs();
 					if (this.background) {
 						this.deferred = new GcDeferred(Date.now() + delay, 'resources');
 						throw this.deferred;

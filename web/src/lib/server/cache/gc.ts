@@ -39,7 +39,8 @@ import {
 	pacedGcDatabase,
 	gcWorkUnit,
 	isGcResourceError,
-	GC_WINDOW_MS,
+	isGcInterrupt,
+	gcResourceDelayMs,
 	gcCheckpoint,
 	gcCheckDeadline
 } from './gc-pacing';
@@ -61,12 +62,12 @@ const REF_SYNC_BATCH = 50;
 const REF_SYNC_MAX_REFS = 250;
 const R2_DELETE_BATCH = 1000;
 /**
- * Doomed objects fetched per evaluation of the reachability CTE in the
- * retention sweep. Each evaluation pays the full closure computation, so this
- * is sized for one pass in the common case (~50k rows ≈ a few MB) while still
- * bounding Worker memory and the D1 response size on pathological sweeps.
+ * Doomed objects fetched per evaluation of the candidate-subgraph CTE in the
+ * retention sweep. One parameter batch per page keeps each delete a single
+ * statement group; progress checkpoints through `retentionWork` between pages,
+ * so a large expiry resumes mid-cache instead of restarting the walk.
  */
-const GC_SWEEP = 50_000;
+const GC_SWEEP = PARAM_BATCH;
 /**
  * Closure evictions per size-budget pass per run. Each round costs a handful
  * of D1 queries against the invocation's subrequest budget; a backlog beyond
@@ -184,11 +185,28 @@ async function acquireGcLock(db: D1): Promise<string | null> {
 }
 
 /** Release only our own lock: a run that outlived the TTL and lost the lock
- * to a newer holder must not delete that holder's row. */
-async function releaseGcLock(db: D1, token: string): Promise<void> {
-	await dbRun(
-		db.prepare(`DELETE FROM server_config WHERE key = '${GC_LOCK_KEY}' AND value = ?1`).bind(token)
-	).catch((e) => console.warn(`gc: lock release failed; the stale lock expires via its TTL: ${e}`));
+ * to a newer holder must not delete that holder's row. Single-attempt, so an
+ * overloaded D1 gets one resource-window cooldown (`cooldown`) and one retry
+ * instead of short back-to-back retries; any other failure falls to the TTL. */
+async function releaseGcLock(db: D1, token: string, cooldown?: () => Promise<void>): Promise<void> {
+	const release = () =>
+		dbRun(
+			db
+				.prepare(`DELETE FROM server_config WHERE key = '${GC_LOCK_KEY}' AND value = ?1`)
+				.bind(token),
+			{ attempts: 1 }
+		);
+	try {
+		try {
+			await release();
+		} catch (e) {
+			if (!cooldown || !isGcResourceError(e)) throw e;
+			await cooldown();
+			await release();
+		}
+	} catch (e) {
+		console.warn(`gc: lock release failed; the stale lock expires via its TTL: ${e}`);
+	}
 }
 
 const MANUAL_GC_KEY = 'gc_manual_at';
@@ -237,6 +255,12 @@ interface GcProgress {
 	advisoryFailures?: number;
 	phase: number;
 	cacheAfter: number;
+	retentionWork?: {
+		cacheId: number;
+		retentionPeriod: number;
+		cutoff: string;
+		afterId: number;
+	};
 	rootAfter?: number;
 	orphanPrepared?: boolean;
 	chunkAfter?: number;
@@ -366,9 +390,7 @@ export async function continueScheduledGc(
 			row = await read();
 		} catch (error) {
 			if (!retry || !isTransientD1Error(error, true)) throw error;
-			const delayMs = isGcResourceError(error)
-				? GC_WINDOW_MS + Math.random() * 5_000
-				: 250 + Math.random() * 250;
+			const delayMs = isGcResourceError(error) ? gcResourceDelayMs() : 250 + Math.random() * 250;
 			console.warn(JSON.stringify({ event: 'nimbus.gc.bootstrap_retry', delayMs, start }));
 			await sleep(delayMs);
 			row = await read();
@@ -378,6 +400,13 @@ export async function continueScheduledGc(
 	let lock: string | null = null;
 	const pacer = new GcPacer(true, Date.now() + GC_SLICE_MS);
 	let job: GcProgress | null = null;
+	let cooledDown = false;
+	const cooldownOnce = async (until?: number) => {
+		if (cooledDown) return;
+		cooledDown = true;
+		const delay = until !== undefined ? Math.max(0, until - Date.now()) : gcResourceDelayMs();
+		if (delay > 0) await sleep(delay);
+	};
 	const save = () =>
 		dbRun(
 			db
@@ -388,6 +417,16 @@ export async function continueScheduledGc(
 				.bind(JSON.stringify(job)),
 			{ attempts: 1 }
 		);
+	const saveWithCooldown = async (): Promise<void> => {
+		try {
+			await save();
+		} catch (error) {
+			if (!isGcResourceError(error) || cooledDown) throw error;
+			await cooldownOnce();
+			if (job) job.nextAt = Math.max(job.nextAt, Date.now());
+			await save();
+		}
+	};
 	try {
 		const pending = await load(true);
 		if ((!pending && !start) || (pending && pending.nextAt > Date.now())) return;
@@ -410,15 +449,19 @@ export async function continueScheduledGc(
 		const yieldRefs = () => pacer.resumeAt > Date.now() || Date.now() - started >= GC_SLICE_MS;
 		let lastSavedAt = started;
 		const checkpoint = async (force = false) => {
-			pacer.check();
+			// Check the soft/resource budget BEFORE issuing an unpaced checkpoint
+			// write: if a heavy query just saturated D1's 10s window, deferring
+			// here routes through the single cooldown+checkpoint path instead of
+			// failing an unpaced write inside a phase's catch block.
+			gcCheckpoint(paced.ATTIC_DB);
 			if (force || Date.now() - lastSavedAt >= 5_000) {
 				await save();
 				lastSavedAt = Date.now();
 			}
-			gcCheckpoint(paced.ATTIC_DB);
 		};
 		const cacheDone = async (id: number) => {
 			job!.cacheAfter = id;
+			delete job!.retentionWork;
 			await checkpoint();
 		};
 		const rootDone = async (id: number) => {
@@ -448,13 +491,14 @@ export async function continueScheduledGc(
 				job.phase++;
 				job.advisoryFailures = 0;
 				job.cacheAfter = 0;
+				delete job.retentionWork;
 				job.rootAfter = 0;
 				job.chunkAfter = 0;
 				job.narSizeAfter = 0;
 				job.orphanPrepared = false;
 			}
 			job.nextAt = Math.max(Date.now(), pacer.resumeAt);
-			await save();
+			await saveWithCooldown();
 			const budgets = pacer.budgets;
 			const yielded = complete === false || job.nextAt > Date.now() || budgets.includes('deadline');
 			console.log(
@@ -482,15 +526,16 @@ export async function continueScheduledGc(
 						completedAt: new Date().toISOString(),
 						phase: 'Complete'
 					})
-				)
+				),
+			{ attempts: 1 }
 		);
-		await dbRun(db.prepare(`DELETE FROM server_config WHERE key='${GC_JOB_KEY}'`));
+		await dbRun(db.prepare(`DELETE FROM server_config WHERE key='${GC_JOB_KEY}'`), { attempts: 1 });
 	} catch (error) {
 		const deferred =
 			error instanceof GcDeferred
 				? error
 				: isGcResourceError(error)
-					? new GcDeferred(Date.now() + GC_WINDOW_MS + Math.random() * 5_000, 'resources')
+					? new GcDeferred(Date.now() + gcResourceDelayMs(), 'resources')
 					: undefined;
 		const resumeAt = deferred?.until ?? Date.now() + 60_000;
 		if (job) job.nextAt = resumeAt;
@@ -513,25 +558,33 @@ export async function continueScheduledGc(
 		if (!lock) return;
 		// Let the resource window clear before checkpoint/lock cleanup writes.
 		// If canceled here, the last checkpoint and deletion receipts replay safely.
-		if (deferred?.reason === 'resources')
-			await new Promise((resolve) => setTimeout(resolve, Math.max(0, deferred.until - Date.now())));
-		if (job && deferred?.reason === 'resources' && (job.phase === 6 || job.phase === 7)) {
+		if (deferred?.reason === 'resources') await cooldownOnce(deferred.until);
+		if (
+			job &&
+			deferred?.reason === 'resources' &&
+			(job.phase === 6 || job.phase === 7 || job.phase === 15)
+		) {
 			const failed = job.phase === 6 ? job.brokenWork?.pending : undefined;
-			if (failed?.queue.length && job.brokenCacheId !== undefined) {
+			if (failed?.inFlight && failed.queue.length && job.brokenCacheId !== undefined) {
+				failed.inFlight = false;
 				const [hash] = failed.queue[0];
 				// Fairness cursor only: no mutation is authorized by this failure.
 				// A large reference must not starve every later group each night.
-				await dbRun(
-					db
-						.prepare(
-							'UPDATE broken_purge_state SET purge_after_hash=?2 WHERE cache_id=?1 AND policy_days=?3 AND upstream_config=?4'
-						)
-						.bind(job.brokenCacheId, hash, failed.days, failed.config),
-					{ attempts: 1 }
-				);
-				failed.queue.shift();
-				failed.plans++;
-				failed.stats.automatic_purge_deferred++;
+				try {
+					await dbRun(
+						db
+							.prepare(
+								'UPDATE broken_purge_state SET purge_after_hash=?2 WHERE cache_id=?1 AND policy_days=?3 AND upstream_config=?4'
+							)
+							.bind(job.brokenCacheId, hash, failed.days, failed.config),
+						{ attempts: 1 }
+					);
+					failed.queue.shift();
+					failed.plans++;
+					failed.stats.automatic_purge_deferred++;
+				} catch (e) {
+					console.warn(`gc: broken-purge fairness cursor update failed: ${e}`);
+				}
 			}
 
 			job.advisoryFailures = (job.advisoryFailures ?? 0) + 1;
@@ -556,11 +609,12 @@ export async function continueScheduledGc(
 				job.phase++;
 				job.advisoryFailures = 0;
 				job.cacheAfter = 0;
+				delete job.retentionWork;
 			}
 		}
-		if (job) await save().catch((e) => console.warn('gc: checkpoint pending', e));
+		if (job) await saveWithCooldown().catch((e) => console.warn('gc: checkpoint pending', e));
 	} finally {
-		if (lock) await releaseGcLock(db, lock);
+		if (lock) await releaseGcLock(db, lock, () => sleep(gcResourceDelayMs()));
 	}
 }
 
@@ -589,7 +643,7 @@ function gcPhases(
 		write('abandoned', () => reapAbandonedCaches(db, stats)),
 		write('pins', () => prunePinRevisions(db, stats)),
 		['detached', () => detachedPass(db, stats, dry, purgeTags, progress.cacheAfter, cacheDone)],
-		['retention', () => retentionPass(db, stats, dry, purgeTags, progress.cacheAfter, cacheDone)],
+		['retention', () => retentionPass(db, stats, dry, purgeTags, progress, cacheDone, checkpoint)],
 		['global', () => gcWorkUnit(db, () => globalSizePass(db, stats, dry, purgeTags))],
 		[
 			'broken',
@@ -674,7 +728,7 @@ function gcPhases(
 			stats.purge_receipts_pending = (await replayPathPurges(env, opts.ctx)).pending;
 		}),
 		write('summary', () => persistLastRun(db, stats, progress.integrity)),
-		write('analyze', () => db.exec('ANALYZE'))
+		write('analyze', () => db.exec('PRAGMA optimize'))
 	];
 }
 
@@ -959,17 +1013,42 @@ const closureStep = (cte: string): string =>
 const DOOMED_COLUMNS =
 	'SELECT o.id, o.store_path_hash, (SELECT nar_hash FROM nar WHERE nar.id = o.nar_id) AS nar_hash FROM object o';
 
+/**
+ * Candidate-subgraph reachability for retention: generalizes REAP_DETACHED_SQL
+ * to the set of detached + expired-attached objects rather than walking the
+ * entire fresh live graph (which reads 1.5M+ rows on a large cache).
+ *
+ * A candidate survives iff it is a gc_root, has a direct fresh attached parent
+ * (via idx_object_ref_child), or is reachable through candidate edges from one.
+ * Mathematically equivalent to walking downward from every fresh/root object,
+ * including cycles and detached chains.
+ */
 const UNREACHABLE_SQL =
-	'WITH RECURSIVE keep(id) AS (' +
-	'  SELECT id FROM object' +
-	'   WHERE cache_id = ?1 AND (' +
-	'     ((?2 IS NULL OR COALESCE(last_accessed_at, created_at) >= ?2) AND detached_at IS NULL)' +
-	'     OR store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
-	'   )' +
-	closureStep('keep') +
+	'WITH RECURSIVE candidate(id) AS MATERIALIZED (' +
+	'  SELECT id FROM object WHERE cache_id = ?1 AND detached_at IS NOT NULL' +
+	'  UNION ALL' +
+	'  SELECT id FROM object WHERE cache_id = ?1 AND detached_at IS NULL' +
+	'    AND (?2 IS NOT NULL AND COALESCE(last_accessed_at, created_at) < ?2)' +
+	'), keep(id) AS (' +
+	'  SELECT c.id FROM candidate c CROSS JOIN object o ON o.id = c.id' +
+	'   WHERE o.store_path_hash IN (SELECT store_path_hash FROM gc_root WHERE cache_id = ?1)' +
+	'      OR EXISTS (' +
+	'        SELECT 1 FROM object_ref r INDEXED BY idx_object_ref_child' +
+	'          CROSS JOIN object p ON p.id = r.object_id' +
+	'         WHERE r.child_id = c.id AND p.cache_id = ?1 AND p.detached_at IS NULL' +
+	'           AND (?2 IS NULL OR COALESCE(p.last_accessed_at, p.created_at) >= ?2)' +
+	'      )' +
+	'  UNION' +
+	'  SELECT r.child_id FROM keep k' +
+	'    CROSS JOIN object_ref r ON r.object_id = k.id' +
+	'    CROSS JOIN object child ON child.id = r.child_id' +
+	'   WHERE r.child_id IS NOT NULL AND child.cache_id = ?1' +
+	'     AND (child.detached_at IS NOT NULL' +
+	'          OR (?2 IS NOT NULL AND COALESCE(child.last_accessed_at, child.created_at) < ?2))' +
 	') ' +
-	DOOMED_COLUMNS +
-	' WHERE o.cache_id = ?1 AND o.id > ?3 AND o.id NOT IN (SELECT id FROM keep)' +
+	'SELECT o.id, o.store_path_hash, (SELECT nar_hash FROM nar WHERE nar.id = o.nar_id) AS nar_hash' +
+	'  FROM candidate c CROSS JOIN object o ON o.id = c.id' +
+	' WHERE o.id > ?3 AND o.id NOT IN (SELECT id FROM keep)' +
 	' ORDER BY o.id LIMIT ?4';
 
 /**
@@ -1244,8 +1323,9 @@ async function retentionPass(
 	stats: GcStats,
 	dryRun: boolean,
 	purgeTags: string[] | undefined,
-	afterCache = 0,
-	cacheDone: (id: number) => Promise<void> = async () => {}
+	progress: GcProgress,
+	cacheDone: (id: number) => Promise<void> = async () => {},
+	checkpoint: (force?: boolean) => Promise<void> = async () => {}
 ): Promise<void> {
 	const caches = (
 		await db
@@ -1254,7 +1334,7 @@ async function retentionPass(
 					'WHERE deleted_at IS NULL AND (retention_period IS NOT NULL OR retention_max_bytes IS NOT NULL) ' +
 					'AND id > ?1 ORDER BY id'
 			)
-			.bind(afterCache)
+			.bind(progress.cacheAfter)
 			.all<{
 				id: number;
 				name: string;
@@ -1266,22 +1346,27 @@ async function retentionPass(
 	for (const cache of caches) {
 		try {
 			if (cache.retention_period != null) {
-				const cutoff = new Date(retentionCutoff(Date.now(), cache.retention_period)).toISOString();
-				stats.expired_objects_reaped += await reapUnreachable(
-					db,
-					cache.id,
-					cache.name,
-					cutoff,
-					dryRun,
-					purgeTags
-				);
+				// Resume a paginated sweep with its original cutoff only while the
+				// cache's retention policy matches; a policy edit invalidates saved
+				// progress so longer retention immediately protects surviving rows.
+				const work =
+					progress.retentionWork?.cacheId === cache.id &&
+					progress.retentionWork.retentionPeriod === cache.retention_period
+						? progress.retentionWork
+						: {
+								cacheId: cache.id,
+								retentionPeriod: cache.retention_period,
+								cutoff: new Date(retentionCutoff(Date.now(), cache.retention_period)).toISOString(),
+								afterId: 0
+							};
+				await reapUnreachable(db, cache.name, work, dryRun, purgeTags, stats, progress, checkpoint);
 			}
 			if (cache.retention_max_bytes != null) {
 				stats.size_evicted_objects += await evictCacheToBudget(db, cache, dryRun, purgeTags);
 			}
 			await cacheDone(cache.id);
 		} catch (e) {
-			if (e instanceof GcDeferred) throw e;
+			if (isGcInterrupt(e)) throw e;
 			console.warn(`gc: retention pass failed for cache ${cache.name}: ${e}`);
 		}
 	}
@@ -1303,28 +1388,41 @@ function gcGraphWork<T>(db: D1, work: () => Promise<T>): Promise<T> {
 	});
 }
 
-/** Delete (or count, when dry) everything unreachable from fresh/root objects. */
+/** Delete (or count, when dry) everything unreachable from fresh/root objects.
+ * Depends on Phase 3 (detachedPass) running immediately before Phase 4: when no
+ * attached object is expired, Phase 3 has already reaped every unreachable
+ * detached object, so the reachability walk is skipped entirely. */
 async function reapUnreachable(
 	db: D1,
-	cacheId: number,
 	cacheName: string,
-	cutoff: string,
+	work: NonNullable<GcProgress['retentionWork']>,
 	dryRun: boolean,
-	purgeTags: string[] | undefined
-): Promise<number> {
-	// Skip the full-cache recursive closure CTE when no object in the cache
-	// is expired or detached.
-	const hasCandidate = await db
-		.prepare(
-			'SELECT 1 FROM object WHERE cache_id = ?1 ' +
-				'AND (detached_at IS NOT NULL OR COALESCE(last_accessed_at, created_at) < ?2) LIMIT 1'
-		)
-		.bind(cacheId, cutoff)
-		.first();
-	if (!hasCandidate) return 0;
+	purgeTags: string[] | undefined,
+	stats: GcStats,
+	progress: GcProgress,
+	checkpoint: (force?: boolean) => Promise<void>
+): Promise<void> {
+	const { cacheId, retentionPeriod, cutoff } = work;
+	// Skip the closure CTE when starting a fresh cache sweep and no attached
+	// object is expired. Resumed sweeps (afterId > 0) skip this preflight
+	// because earlier pages may have deleted the last expired attached parents
+	// of a still-remaining detached tail. Preserve exact COALESCE semantics:
+	// revival can reset created_at while retaining an older last_accessed_at.
+	if (work.afterId === 0) {
+		const hasCandidate = await db
+			.prepare(
+				'SELECT 1 FROM object WHERE cache_id = ?1 ' +
+					'AND detached_at IS NULL AND COALESCE(last_accessed_at, created_at) < ?2 LIMIT 1'
+			)
+			.bind(cacheId, cutoff)
+			.first();
+		if (!hasCandidate) {
+			delete progress.retentionWork;
+			return;
+		}
+	}
 
-	let reaped = 0;
-	let afterId = 0;
+	let afterId = work.afterId;
 	for (;;) {
 		const sweep = await gcGraphWork(db, async () => {
 			const rows = (
@@ -1341,10 +1439,18 @@ async function reapUnreachable(
 			}
 			return rows;
 		});
-		if (sweep.length === 0) return reaped;
+		if (sweep.length === 0) {
+			delete progress.retentionWork;
+			return;
+		}
 		afterId = sweep[sweep.length - 1].id;
-		reaped += sweep.length;
-		if (sweep.length < GC_SWEEP) return reaped;
+		stats.expired_objects_reaped += sweep.length;
+		if (sweep.length < GC_SWEEP) {
+			delete progress.retentionWork;
+			return;
+		}
+		progress.retentionWork = { cacheId, retentionPeriod, cutoff, afterId };
+		await checkpoint();
 	}
 }
 
@@ -1911,14 +2017,14 @@ async function detachedPass(
 				const doomed = (await db.prepare(REAP_DETACHED_SQL).bind(cache.id).all<DoomedRow>())
 					.results;
 				stats.detached_objects_reaped += doomed.length;
-				continue;
+			} else {
+				const result = await reapDetachedForCache(db, cache.id, cache.name);
+				stats.detached_objects_reaped += result.count;
+				purgeTags?.push(...result.tags);
 			}
-			const result = await reapDetachedForCache(db, cache.id, cache.name);
-			stats.detached_objects_reaped += result.count;
-			purgeTags?.push(...result.tags);
 			await cacheDone(cache.id);
 		} catch (e) {
-			if (e instanceof GcDeferred) throw e;
+			if (isGcInterrupt(e)) throw e;
 			console.warn(`gc: detached pass failed for cache ${cache.name}: ${e}`);
 		}
 	}
@@ -1946,6 +2052,7 @@ async function prunePinRevisions(db: D1, stats: GcStats): Promise<void> {
 			.run();
 		stats.pin_revisions_pruned = result.meta.changes ?? 0;
 	} catch (e) {
+		if (isGcInterrupt(e)) throw e;
 		console.warn(`gc: pin revision prune failed: ${e}`);
 	}
 }
@@ -2048,7 +2155,7 @@ async function closureIntegrityReport(
 		// read-path request fills, not GC state.
 		if (!work.probed)
 			await probeUncoveredRefs(db, stats, work, checkpoint).catch((e) => {
-				if (e instanceof GcDeferred) throw e;
+				if (isGcInterrupt(e)) throw e;
 				console.warn(`gc: integrity ref probe failed: ${e}`);
 				work.probed = true;
 			});
@@ -2084,7 +2191,7 @@ async function closureIntegrityReport(
 		}
 		return { incompleteObjects: work.count, examples: work.examples };
 	} catch (e) {
-		if (e instanceof GcDeferred) throw e;
+		if (isGcInterrupt(e)) throw e;
 		console.warn(`gc: closure integrity report failed: ${e}`);
 		return null;
 	}
@@ -2109,6 +2216,7 @@ async function reapAbandonedCaches(db: D1, stats: GcStats): Promise<void> {
 		);
 		stats.abandoned_caches_reaped = results[results.length - 1]?.meta.changes ?? 0;
 	} catch (e) {
+		if (isGcInterrupt(e)) throw e;
 		console.warn(`gc: abandoned cache reap failed: ${e}`);
 	}
 }
@@ -2146,7 +2254,7 @@ async function reapOrphans(
 				]);
 				stats.orphan_nars_reaped += results[results.length - 1]?.meta.changes ?? 0;
 			} catch (error) {
-				if (error instanceof GcDeferred) throw error;
+				if (isGcInterrupt(error)) throw error;
 				console.warn(`gc: orphan NAR reap failed: ${error}`);
 			}
 			await db

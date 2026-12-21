@@ -1,6 +1,6 @@
 // Maintenance reads over the reference graph recorded by GC. Check actual
 // object rows as well as child_id: a repair push is visible before ref-sync.
-import { dbAll } from './db';
+import { dbAll, dbFirst } from './db';
 import {
 	filterUpstreamPaths,
 	findExistingPaths,
@@ -12,6 +12,64 @@ import {
 type D1 = App.Platform['env']['ATTIC_DB'];
 const PAGE_SIZE = 100;
 const REFERENCE_SCAN_HASHES = 512;
+const SMALL_CACHE_MAX_OBJECTS = 2048;
+const SMALL_CACHE_MAX_EDGES = 16384;
+
+/** Attached objects past the push grace: the only parents whose unresolved
+ * edges count as uncovered. Bind ?1 = cache id, ?2 = grace cutoff. */
+const LIVE_PARENT_WHERE = 'cache_id = ?1 AND created_at < ?2 AND detached_at IS NULL';
+
+type ReferenceWindow = {
+	hashes: string[];
+	end: string | undefined;
+	more: boolean;
+	scanned: number;
+};
+
+/** Bounded cache-local window for small interactive caches: avoids stepping
+ * through a large sibling cache's global object_ref keyspace. Returns null if
+ * either the object count or unresolved-edge budget overflows, so callers fall
+ * back safely to the global skip-scan without treating partial scans as full. */
+async function localReferenceWindow(
+	db: D1,
+	cacheId: number,
+	graceCutoff: string,
+	after: string
+): Promise<ReferenceWindow | null> {
+	const countRow = await dbFirst<{ n: number }>(
+		db
+			.prepare(
+				`SELECT COUNT(*) AS n FROM (
+				   SELECT 1 FROM object INDEXED BY idx_object_cache_created
+				   WHERE ${LIVE_PARENT_WHERE}
+				   LIMIT ${SMALL_CACHE_MAX_OBJECTS + 1}
+				 )`
+			)
+			.bind(cacheId, graceCutoff)
+	);
+	if (!countRow || countRow.n > SMALL_CACHE_MAX_OBJECTS) return null;
+	const { results } = await dbAll<{ ref_hash: string }>(
+		db
+			.prepare(
+				`SELECT r.ref_hash
+				 FROM object o INDEXED BY idx_object_cache_created
+				 CROSS JOIN object_ref r ON r.object_id = o.id
+				 WHERE o.cache_id = ?1 AND o.created_at < ?2 AND o.detached_at IS NULL
+				   AND r.child_id IS NULL AND r.ref_hash > ?3
+				 LIMIT ${SMALL_CACHE_MAX_EDGES + 1}`
+			)
+			.bind(cacheId, graceCutoff, after)
+	);
+	if (results.length > SMALL_CACHE_MAX_EDGES) return null;
+	const distinct = [...new Set(results.map((r) => r.ref_hash))].sort();
+	const hashes = distinct.slice(0, REFERENCE_SCAN_HASHES);
+	return {
+		hashes,
+		end: hashes.at(-1),
+		more: distinct.length > REFERENCE_SCAN_HASHES,
+		scanned: hashes.length
+	};
+}
 
 export async function referenceWindow(db: D1, after = '') {
 	// Skip-scan distinct ref_hash values via idx_object_ref_ref_hash: jumping
@@ -83,10 +141,29 @@ export async function uncoveredReferences(
 	upstreams: Upstream[],
 	after = '',
 	pageSize = PAGE_SIZE,
-	boundedScan = true
+	{
+		boundedScan = true,
+		preferCacheLocal = false
+	}: {
+		boundedScan?: boolean;
+		/** Interactive checks: try a bounded cache-local window before the
+		 * global skip-scan (see localReferenceWindow). */
+		preferCacheLocal?: boolean;
+	} = {}
 ) {
 	if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > PAGE_SIZE)
 		throw new Error('Invalid reference page size');
+	const graceCutoff = new Date(Date.now() - INTEGRITY_PUSH_GRACE_MS).toISOString();
+	// Short-circuit empty or grace-only caches before touching the global
+	// object_ref table, so checking an empty cache completes in one indexed probe.
+	const hasParent = await dbFirst(
+		db
+			.prepare(
+				`SELECT 1 FROM object INDEXED BY idx_object_cache_created WHERE ${LIVE_PARENT_WHERE} LIMIT 1`
+			)
+			.bind(cacheId, graceCutoff)
+	);
+	if (!hasParent) return { references: [], next_cursor: null, scanned_hashes: 0 };
 	const coverage = upstreams.map((u) => ({
 		id: u.id,
 		cutoff: new Date(Date.now() - upstreamTtlSecs(u) * 1000).toISOString()
@@ -95,10 +172,12 @@ export async function uncoveredReferences(
 	// scans the entire covered graph when fewer than one page are missing.
 	// Background GC follows empty scan windows and checkpoints their cursor.
 	// Interactive callers expose scan progress, including empty windows.
-	const window = boundedScan ? await referenceWindow(db, after) : undefined;
+	const window = boundedScan
+		? ((preferCacheLocal ? await localReferenceWindow(db, cacheId, graceCutoff, after) : null) ??
+			(await referenceWindow(db, after)))
+		: undefined;
 	const end = window?.end;
 	if (window && !end) return { references: [], next_cursor: null, scanned_hashes: 0 };
-	const graceCutoff = new Date(Date.now() - INTEGRITY_PUSH_GRACE_MS).toISOString();
 	const coverageJson = JSON.stringify(coverage);
 	// When bounded, filter the <=512 distinct window hashes against local
 	// objects and upstream verdicts BEFORE touching object_ref, skipping all
@@ -117,6 +196,7 @@ export async function uncoveredReferences(
 			   CROSS JOIN object o ON o.id = r.object_id
 			   WHERE r.ref_hash = j.value AND r.child_id IS NULL
 			     AND o.cache_id = ?1 AND o.detached_at IS NULL AND o.created_at < ?2)
+			 ORDER BY j.value
 			 LIMIT ${pageSize + 1}
 			), uncovered AS (
 			 SELECT c.ref_hash, MIN(r.object_id) AS parent_id, COUNT(*) AS referrers
@@ -163,9 +243,16 @@ export async function uncoveredReferences(
 		store_path: `/nix/store/${name}`,
 		referrers
 	}));
+	const truncated = results.length > pageSize;
+	const lastReturned = truncated ? references.at(-1)!.hash : null;
+	const scannedHashes = window
+		? lastReturned
+			? window.hashes.indexOf(lastReturned) + 1
+			: window.scanned
+		: 0;
 	return {
 		references,
-		scanned_hashes: window?.scanned ?? 0,
-		next_cursor: results.length > pageSize ? references.at(-1)!.hash : window?.more ? end! : null
+		scanned_hashes: scannedHashes,
+		next_cursor: lastReturned ?? (window?.more ? end! : null)
 	};
 }

@@ -63,7 +63,13 @@ import {
 import { measure, countLoopbackFallback, streamObservation } from './latency';
 import { stripSha256 } from '../attic/nix-base32';
 import { readRpcResult } from './rpc';
-import { readStoreMetadata, withStoreRecovery, isStoreTransportFailure } from './store-transport';
+import {
+	readStoreMetadata,
+	withStoreRecovery,
+	isStoreTransportFailure,
+	nestedDeadlineAt,
+	STORE_NARINFO_HEADER_TIMEOUT_MS
+} from './store-transport';
 import { withSpan } from './tracing';
 
 type Env = App.Platform['env'];
@@ -480,6 +486,10 @@ async function serveAnonymousNarInfo(
 	hash: string
 ): Promise<Response> {
 	if (hash.length !== 32) return errorResponse(400, 'Invalid store path hash');
+	// Bound nested /_proxy and /_proxy_upstream loopbacks by the envelope's own
+	// header timeout so a stalled one recovers before the gateway times out the
+	// entire envelope and fires a duplicate origin attempt.
+	const deadlineAt = nestedDeadlineAt(STORE_NARINFO_HEADER_TIMEOUT_MS);
 	// Read candidates directly rather than nesting a /_meta/path loopback:
 	// when both the envelope and /_meta expired together under SWR, a stale
 	// /_meta snapshot forced this envelope to Cache-Control: no-store (BYPASS),
@@ -519,7 +529,9 @@ async function serveAnonymousNarInfo(
 					ctx,
 					keyed,
 					() => serveStore(keyed, env, ctx),
-					(response) => response.text()
+					(response) => response.text(),
+					undefined,
+					{ deadlineAt }
 				)
 			)
 		);

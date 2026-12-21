@@ -153,3 +153,107 @@ it('bounds an empty covered window and preserves a later missing reference curso
 	expect(next.next_cursor).toBeNull();
 	f.sqlite.close();
 });
+
+it('short-circuits an empty cache without scanning a large sibling cache', async () => {
+	const f = fixture();
+	const refs = Array.from({ length: 600 }, (_, i) => i + 1);
+	f.object(1000, refs, 1);
+	await syncObjectRefs(f.db);
+	const queries: string[] = [];
+	const prepare = f.db.prepare.bind(f.db);
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		queries.push(sql);
+		return prepare(sql);
+	});
+	// Cache 2 has zero objects; it must complete immediately without touching object_ref.
+	const result = await uncoveredReferences(f.db, 2, [], '', 10, { preferCacheLocal: true });
+	expect(result).toEqual({ references: [], next_cursor: null, scanned_hashes: 0 });
+	expect(queries.some((q) => q.includes('distinct_refs'))).toBe(false);
+	f.sqlite.close();
+});
+
+it('scans a small cache locally without traversing a large sibling cache keyspace', async () => {
+	const f = fixture();
+	// Sibling cache 1 has 600 distinct refs that sort before cache 2's single missing ref.
+	const siblingRefs = Array.from({ length: 600 }, (_, i) => i + 1);
+	f.object(1000, siblingRefs, 1);
+	f.object(2000, [999], 2);
+	await syncObjectRefs(f.db);
+	const queries: string[] = [];
+	const prepare = f.db.prepare.bind(f.db);
+	vi.spyOn(f.db, 'prepare').mockImplementation((sql) => {
+		queries.push(sql);
+		return prepare(sql);
+	});
+	const result = await uncoveredReferences(f.db, 2, [], '', 10, { preferCacheLocal: true });
+	expect(result.references.map((r) => r.hash)).toEqual([hash(999)]);
+	expect(result.next_cursor).toBeNull();
+	expect(result.scanned_hashes).toBe(1);
+	expect(queries.some((q) => q.includes('distinct_refs'))).toBe(false);
+	f.sqlite.close();
+});
+
+it('counts scanned_hashes only through the committed cursor when a window paginates early', async () => {
+	const f = fixture();
+	const refs = Array.from({ length: 30 }, (_, i) => i + 1);
+	f.object(1000, refs, 1);
+	await syncObjectRefs(f.db);
+	const page = await uncoveredReferences(f.db, 1, [], '', 10);
+	expect(page.references).toHaveLength(10);
+	expect(page.next_cursor).toBe(hash(10));
+	expect(page.scanned_hashes).toBe(10);
+	f.sqlite.close();
+});
+
+it('falls back to the global window when a cache exceeds the local object or edge budget', async () => {
+	// Object-count overflow (> 2048 qualifying objects)
+	const f1 = fixture();
+	f1.sqlite.exec('BEGIN');
+	const insertObj = f1.sqlite.prepare(
+		'INSERT INTO object (cache_id, nar_id, store_path_hash, store_path, refs, created_at) VALUES (1, 1, ?, ?, ?, ?)'
+	);
+	for (let i = 1; i <= 2049; i++) {
+		insertObj.run(
+			hash(i),
+			`/nix/store/${name(i)}`,
+			i === 1 ? JSON.stringify([name(9999)]) : '[]',
+			old
+		);
+	}
+	f1.sqlite.prepare('INSERT INTO object_ref (object_id, ref_hash) VALUES (1, ?)').run(hash(9999));
+	f1.sqlite.exec('COMMIT');
+	const q1: string[] = [];
+	const p1 = f1.db.prepare.bind(f1.db);
+	vi.spyOn(f1.db, 'prepare').mockImplementation((sql) => {
+		q1.push(sql);
+		return p1(sql);
+	});
+	const r1 = await uncoveredReferences(f1.db, 1, [], '', 10, { preferCacheLocal: true });
+	expect(r1.references.map((r) => r.hash)).toEqual([hash(9999)]);
+	expect(q1.some((q) => q.includes('distinct_refs'))).toBe(true);
+	f1.sqlite.close();
+
+	// Edge-count overflow (> 16384 unresolved edges on a single object)
+	const f2 = fixture();
+	f2.object(
+		20000,
+		Array.from({ length: 10 }, (_, i) => i + 1),
+		1
+	);
+	f2.sqlite.exec('BEGIN');
+	const insertEdge = f2.sqlite.prepare(
+		'INSERT INTO object_ref (object_id, ref_hash) VALUES (1, ?)'
+	);
+	for (let i = 1; i <= 16385; i++) insertEdge.run(hash(i));
+	f2.sqlite.exec('COMMIT');
+	const q2: string[] = [];
+	const p2 = f2.db.prepare.bind(f2.db);
+	vi.spyOn(f2.db, 'prepare').mockImplementation((sql) => {
+		q2.push(sql);
+		return p2(sql);
+	});
+	const r2 = await uncoveredReferences(f2.db, 1, [], '', 10, { preferCacheLocal: true });
+	expect(r2.references).toHaveLength(10);
+	expect(q2.some((q) => q.includes('distinct_refs'))).toBe(true);
+	f2.sqlite.close();
+});
