@@ -6,7 +6,15 @@ const READ_RETRY_WINDOW_MS = 5_000;
 /** Shared by the replica and primary of one logical SELECT-only read.
  * Initial statements still run: a multi-query config load is not truncated.
  * Only additional attempts consume this budget. No I/O promises are shared. */
-class ReadRetryBudget {
+export class ReadRetryBudget {
+	/** Batch members install the same counters in their own I/O contexts.
+	 * The batch closes them when it publishes its final outcome. */
+	run<T>(work: () => Promise<T>): Promise<T> {
+		return current.run(this, work);
+	}
+	get isClosed() {
+		return this.closed;
+	}
 	private left = READ_RETRIES;
 	private closed = false;
 	private readonly until = Date.now() + READ_RETRY_WINDOW_MS;

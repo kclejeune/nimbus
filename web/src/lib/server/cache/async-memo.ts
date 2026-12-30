@@ -41,6 +41,12 @@ export class AsyncMemo<V> {
 			this.loads.delete(key);
 		}
 	}
+	/** A background refresh must never resurrect an expired or invalidated entry. */
+	replaceIfCurrent(key: string, expected: V, value: V, ttl: number): boolean {
+		if (this.values.get(key) !== expected) return false;
+		this.values.set(key, value, ttl);
+		return true;
+	}
 	async get(
 		key: string,
 		load: (renew: (until: number) => void) => Promise<V>,

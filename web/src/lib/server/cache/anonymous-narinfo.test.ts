@@ -784,3 +784,238 @@ it('takes over abandoned membership before the metadata deadline', async () => {
 		vi.useRealTimers();
 	}
 });
+
+it('batches distinct admitted path fills and keeps membership separate across the 32-key limit', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx } = edge();
+		const hashes = Array.from({ length: 34 }, () => freshHash());
+		hold(hashes[1]);
+		hold(hashes[33]);
+		const query = vi.spyOn(db, 'cachesWithStorePathHashes');
+		const fills = Promise.all(hashes.map((hash) => readFreshCandidates(env, 'path', hash, ctx)));
+		await vi.advanceTimersByTimeAsync(50);
+		const results = await fills;
+		expect(query.mock.calls.map(([, keys]) => keys.length)).toEqual([32, 2]);
+		for (const [i, result] of results.entries()) {
+			expect(result.rows).toEqual(
+				i === 1 || i === 33 ? await db.cachesWithStorePathHash(env.ATTIC_DB, hashes[i]) : []
+			);
+		}
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('shares a batch failure and lets subsequent reads recover', async () => {
+	const { ctx } = edge();
+	const keys = [freshHash(), freshHash()];
+	vi.spyOn(db, 'cachesWithStorePathHashes').mockRejectedValueOnce(new Error('bad query'));
+	const read = () => keys.map((key) => readFreshCandidates(env, 'path', key, ctx));
+	const failed = await Promise.allSettled(read());
+	expect(failed.map((x) => x.status)).toEqual(['rejected', 'rejected']);
+	expect(await Promise.all(read())).toHaveLength(2);
+});
+
+// Give each simulated burst independent D1 pressure and hedge state.
+async function batchFixture() {
+	vi.resetModules();
+	const db = await import('./db');
+	const { batchCandidates } = await import('./candidate-batch');
+	const { readFreshCandidates, invalidateCandidates } = await import('./metadata');
+	return { db, batchCandidates, readFreshCandidates, invalidateCandidates };
+}
+
+it('rescues stalled batch followers with a single shared query', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx } = edge();
+		const { db, readFreshCandidates } = await batchFixture();
+		const keys = [freshHash(), freshHash(), freshHash(), freshHash()];
+		hold(keys[1]);
+		const stalled = new Promise<Map<string, db.LiveCacheRow[]>>((resolve) =>
+			setTimeout(() => resolve(new Map()), 2700)
+		);
+		const query = vi
+			.spyOn(db, 'cachesWithStorePathHashes')
+			.mockReturnValueOnce(stalled)
+			.mockReturnValueOnce(stalled);
+		const readers = keys.map((key) => readFreshCandidates(env, 'path', key, ctx));
+		await vi.advanceTimersByTimeAsync(2600);
+		expect((await Promise.all(readers)).map((x) => x.rows.length)).toEqual([0, 1, 0, 0]);
+		expect(query).toHaveBeenCalledTimes(3);
+		await vi.advanceTimersByTimeAsync(200);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('keeps a replacement fill separate when a queued key is invalidated', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx } = edge();
+		const { db, readFreshCandidates, invalidateCandidates } = await batchFixture();
+		const a = freshHash(),
+			b = freshHash();
+		const read = (key: string) => readFreshCandidates(env, 'path', key, ctx);
+		const original = [read(a), read(b)];
+		await vi.advanceTimersByTimeAsync(1);
+		invalidateCandidates('path', a);
+		const single = vi.spyOn(db, 'cachesWithStorePathHash');
+		const replacement = read(a);
+		await vi.advanceTimersByTimeAsync(30);
+		await Promise.all([...original, replacement]);
+		expect(single).toHaveBeenCalledWith(expect.anything(), a);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('lets the next caller dispatch if the first caller disappears before wakeup', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx } = edge();
+		const { db, batchCandidates } = await batchFixture();
+		const first = freshHash(),
+			second = freshHash();
+		const query = vi.spyOn(db, 'cachesWithStorePathHashes');
+		void batchCandidates(env.ATTIC_DB, first, ctx);
+		vi.clearAllTimers();
+		const result = batchCandidates(env.ATTIC_DB, second, ctx);
+		await vi.advanceTimersByTimeAsync(30);
+		expect(await result).toEqual([]);
+		expect(query).toHaveBeenCalledWith(expect.anything(), [first, second]);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('waits for original success after a failed rescue and reports a single outcome', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx } = edge();
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const { db, batchCandidates } = await batchFixture();
+		const delayed = () =>
+			new Promise<Map<string, db.LiveCacheRow[]>>((resolve) =>
+				setTimeout(() => resolve(new Map()), 2400)
+			);
+		vi.spyOn(db, 'cachesWithStorePathHashes')
+			.mockImplementationOnce(delayed)
+			.mockImplementationOnce(delayed)
+			.mockRejectedValueOnce(new Error('rescue failed'));
+		const results = Promise.all(
+			[freshHash(), freshHash()].map((key) => batchCandidates(env.ATTIC_DB, key, ctx))
+		);
+		await vi.advanceTimersByTimeAsync(3100);
+		expect(await results).toEqual([[], []]);
+		const events = log.mock.calls
+			.map(([msg]) => JSON.parse(msg))
+			.filter((x) => x.event === 'nimbus.candidate_batch');
+		expect(events).toMatchObject([{ ok: true, source: 'original', readRetries: 1 }]);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('closes the retry budget for late failures after a rescue win', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx } = edge();
+		const { db, batchCandidates } = await batchFixture();
+		const attempt = vi.fn(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 2500));
+			throw new Error('Network connection lost');
+		});
+		const delayed = () => db.withD1Retry(attempt);
+		vi.spyOn(db, 'cachesWithStorePathHashes')
+			.mockImplementationOnce(delayed)
+			.mockImplementationOnce(delayed)
+			.mockResolvedValue(new Map());
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const results = Promise.all(
+			[freshHash(), freshHash()].map((key) => batchCandidates(env.ATTIC_DB, key, ctx))
+		);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(await results).toEqual([[], []]);
+		expect(attempt).toHaveBeenCalledTimes(2);
+		const events = log.mock.calls
+			.map(([msg]) => JSON.parse(msg))
+			.filter((x) => x.event === 'nimbus.candidate_batch');
+		expect(events).toMatchObject([{ ok: true, source: 'rescue', readRetries: 1 }]);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('does not rescue through a D1 resource window', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx } = edge();
+		const { db, batchCandidates } = await batchFixture();
+		const attempt = vi
+			.fn()
+			.mockRejectedValueOnce(new Error('too many resources consumed within a 10 second window'))
+			.mockResolvedValue(new Map());
+		const query = vi
+			.spyOn(db, 'cachesWithStorePathHashes')
+			.mockImplementation(() => db.withD1Retry(attempt));
+		const results = Promise.all(
+			[freshHash(), freshHash()].map((key) => batchCandidates(env.ATTIC_DB, key, ctx))
+		);
+		await vi.advanceTimersByTimeAsync(2999);
+		expect(attempt).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(await results).toEqual([[], []]);
+		expect(query).toHaveBeenCalledTimes(1);
+		expect(attempt).toHaveBeenCalledTimes(2);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it.each(['original', 'rescue', 'timeout'])(
+	'preserves the %s outcome at the batch deadline',
+	async (source) => {
+		vi.useFakeTimers();
+		try {
+			const { db, batchCandidates } = await batchFixture();
+			const { ctx } = edge();
+			const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+			vi.spyOn(Math, 'random').mockReturnValue(0.01);
+			const hung = new Promise<Map<string, db.LiveCacheRow[]>>(() => {});
+			const failure = new Error('too many resources consumed within a 10 second window');
+			const attempt = vi.fn().mockRejectedValue(failure);
+			const query = vi.spyOn(db, 'cachesWithStorePathHashes');
+			const original = () =>
+				new Promise<Map<string, db.LiveCacheRow[]>>((_, reject) =>
+					setTimeout(() => reject(failure), 2500)
+				);
+			query
+				.mockImplementationOnce(source === 'original' ? original : () => hung)
+				.mockImplementationOnce(source === 'original' ? original : () => hung)
+				.mockImplementationOnce(source === 'rescue' ? () => db.withD1Retry(attempt) : () => hung);
+			const results = Promise.allSettled(
+				[freshHash(), freshHash()].map((key) => batchCandidates(env.ATTIC_DB, key, ctx))
+			);
+			await vi.advanceTimersByTimeAsync(6100);
+			expect(query).toHaveBeenCalledTimes(3);
+			expect(attempt).toHaveBeenCalledTimes(source === 'rescue' ? 1 : 0);
+			for (const result of await results) {
+				expect(result).toMatchObject({
+					status: 'rejected',
+					reason: { message: source === 'timeout' ? 'Candidate lookup timed out' : failure.message }
+				});
+			}
+			const events = log.mock.calls.map(([msg]) => JSON.parse(msg));
+			expect(events.filter((x) => x.event === 'nimbus.candidate_batch')).toMatchObject([
+				{ ok: false, source, timedOut: true }
+			]);
+			expect(events.filter((x) => x.event === 'nimbus.candidate_batch_follower')).toMatchObject([
+				{ pickupMs: expect.any(Number) }
+			]);
+		} finally {
+			vi.useRealTimers();
+		}
+	}
+);

@@ -25,7 +25,13 @@ const CACHE_ROW_TTL_MS = 30_000;
 // create (where invalidateCacheRow cannot reach).
 const CACHE_ROW_MISS_TTL_MS = 5_000;
 const CACHE_ROW_MEMO_MAX_ENTRIES = 10_000;
-const cacheRowMemo = new AsyncMemo<CacheRow | null>(CACHE_ROW_TTL_MS, CACHE_ROW_MEMO_MAX_ENTRIES);
+function entry(row: CacheRow | null) {
+	return { row, refreshAt: Date.now() + 20_000 + Math.random() * 5000 };
+}
+const cacheRowMemo = new AsyncMemo<ReturnType<typeof entry>>(
+	CACHE_ROW_TTL_MS,
+	CACHE_ROW_MEMO_MAX_ENTRIES
+);
 
 export interface CacheListRow {
 	name: string;
@@ -80,15 +86,50 @@ export async function findCacheCached(
 	let loaded = false;
 	let outcome = 'error';
 	try {
-		const row = await cacheRowMemo.get(
+		const current = await cacheRowMemo.get(
 			name,
 			async () => {
 				loaded = true;
 				if (admit) await admit();
-				return hedgedReplicaRead(db, ctx, (session) => findCache(session, name));
+				return entry(await hedgedReplicaRead(db, ctx, (session) => findCache(session, name)));
 			},
-			(row) => (row ? CACHE_ROW_TTL_MS : CACHE_ROW_MISS_TTL_MS)
+			({ row }) => (row ? CACHE_ROW_TTL_MS : CACHE_ROW_MISS_TTL_MS)
 		);
+		const { row } = current;
+		// A refresh spends the triggering client's backend admission when
+		// supplied. A refusal leaves this hit free and normal expiry retries.
+		if (row && ctx && Date.now() >= current.refreshAt) {
+			current.refreshAt = Infinity;
+			ctx.waitUntil(
+				(async () => {
+					const start = Date.now();
+					let result = 'admission_failed';
+					try {
+						if (admit) await admit();
+						result = 'failed';
+						const fresh = await hedgedReplicaRead(db, ctx, (session) => findCache(session, name));
+						result = cacheRowMemo.replaceIfCurrent(
+							name,
+							current,
+							entry(fresh),
+							fresh ? CACHE_ROW_TTL_MS : CACHE_ROW_MISS_TTL_MS
+						)
+							? 'updated'
+							: 'discarded';
+					} catch {
+						// Keep the original deadline on admission or database failure.
+					}
+					console.log(
+						JSON.stringify({
+							event: 'nimbus.cache_refresh',
+							cache: name,
+							result,
+							ms: Date.now() - start
+						})
+					);
+				})()
+			);
+		}
 		outcome = row ? 'found' : 'missing';
 		return row;
 	} finally {

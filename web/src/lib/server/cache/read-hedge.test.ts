@@ -567,3 +567,94 @@ it('does not send an exhausted resource-window read to the primary', async () =>
 	expect(query).toHaveBeenCalledTimes(2);
 	expect(withSession).toHaveBeenCalledTimes(1);
 });
+
+it('backs off after consecutive losses, preserves failover and probes again', async () => {
+	const { db, ctx, primary, withSession } = source();
+	for (let i = 0; i < 2; i++) {
+		const pending = deferred<string>();
+		const value = hedge(db, ctx, async (session) => {
+			if (session === primary) throw new Error('primary unavailable');
+			return pending.promise;
+		});
+		await vi.advanceTimersByTimeAsync(550);
+		pending.resolve('ok');
+		expect(await value).toBe('ok');
+		await vi.advanceTimersByTimeAsync(1000);
+	}
+	const pending = deferred<string>();
+	const value = hedge(db, ctx, async (session) =>
+		session === primary ? 'probe' : pending.promise
+	);
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(withSession.mock.calls.filter(([x]) => x === 'first-primary')).toHaveLength(2);
+	expect(
+		await hedge(db, ctx, async (session) => {
+			if (session === primary) return 'failover';
+			throw new Error('D1_ERROR: Network connection lost.');
+		})
+	).toBe('failover');
+	await vi.advanceTimersByTimeAsync(3200);
+	expect(await value).toBe('probe');
+	pending.resolve('late');
+});
+
+it('counts primary failures before either slow replica settles and permits a stalled probe', async () => {
+	const { db, ctx, primary, withSession } = source();
+	const slow = deferred<string>();
+	const read = async (s: D1Database) => {
+		if (s === primary) throw new Error('failed primary');
+		return slow.promise;
+	};
+	const a = hedge(db, ctx, read);
+	await vi.advanceTimersByTimeAsync(1100);
+	const b = hedge(db, ctx, read);
+	await vi.advanceTimersByTimeAsync(1100);
+	const probe = hedge(db, ctx, async (s) => (s === primary ? 'probe' : slow.promise));
+	await vi.advanceTimersByTimeAsync(1700);
+	expect(withSession.mock.calls.filter(([x]) => x === 'first-primary')).toHaveLength(2);
+	await vi.advanceTimersByTimeAsync(100);
+	expect(await probe).toBe('probe');
+	slow.resolve('done');
+	await Promise.all([a, b]);
+});
+
+it('forgets old losses and counts simultaneous failures', async () => {
+	const { db, ctx, primary } = source();
+	const fail = async () => {
+		const pending = deferred<string>();
+		const result = expect(
+			hedge(db, ctx, async (s) => {
+				if (s === primary) throw new Error('failed');
+				return pending.promise;
+			})
+		).rejects.toThrow('replica');
+		await vi.advanceTimersByTimeAsync(501);
+		pending.reject(new Error('replica'));
+		await result;
+	};
+	await fail();
+	await vi.advanceTimersByTimeAsync(31000);
+	await fail();
+	await vi.advanceTimersByTimeAsync(1100);
+	const slow = deferred<string>();
+	const probe = hedge(db, ctx, async (s) => (s === primary ? 'probe' : slow.promise));
+	await vi.advanceTimersByTimeAsync(500);
+	expect(await probe).toBe('probe');
+	slow.resolve('done');
+});
+
+it('stops a waiting hedge when another batch attempt completes', async () => {
+	const { ReadRetryBudget } = await import('./d1-read-budget');
+	const { db, ctx, withSession } = source();
+	const budget = new ReadRetryBudget();
+	const replica = deferred<string>();
+	const result = expect(budget.run(() => hedge(db, ctx, () => replica.promise))).rejects.toThrow(
+		'Read group already completed'
+	);
+	await vi.advanceTimersByTimeAsync(499);
+	budget.close();
+	await vi.advanceTimersByTimeAsync(1);
+	await result;
+	expect(withSession).toHaveBeenCalledTimes(1);
+	replica.resolve('late');
+});

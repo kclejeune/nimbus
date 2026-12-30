@@ -125,3 +125,46 @@ describe('findCacheCached', () => {
 		expect(reads()).toBe(2);
 	});
 });
+
+describe('background visibility refresh', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		invalidateCacheRow();
+	});
+	it.each(['refresh', 'invalidate', 'expire', 'fail'])(
+		'preserves visibility deadlines on %s',
+		async (mode) => {
+			vi.useFakeTimers();
+			const tasks: Promise<unknown>[] = [];
+			const ctx = {
+				waitUntil: (task: Promise<unknown>) => tasks.push(task)
+			} as unknown as App.Platform['ctx'];
+			const fresh = { ...ROW, is_public: 0 };
+			const all = vi
+				.fn()
+				.mockResolvedValueOnce({ results: [ROW] })
+				.mockImplementationOnce(async () => {
+					await new Promise((r) => setTimeout(r, 100));
+					if (mode === 'fail') throw new Error('unavailable');
+					return { results: [fresh] };
+				})
+				.mockResolvedValue({ results: [] });
+			const db = { prepare: () => ({ bind: () => ({ all }) }) } as unknown as D1Database;
+			const read = () => findCacheCached(db, 'demo', ctx);
+			await read();
+			vi.advanceTimersByTime(mode === 'expire' ? 29999 : 25000);
+			expect(await read()).toEqual(ROW);
+			expect(await read()).toEqual(ROW);
+			expect(tasks).toHaveLength(1);
+			if (mode === 'invalidate') invalidateCacheRow('demo');
+			await vi.advanceTimersByTimeAsync(100);
+			await Promise.all(tasks);
+			if (mode === 'fail') {
+				expect(await read()).toEqual(ROW);
+				vi.advanceTimersByTime(5000);
+			}
+			expect(await read()).toEqual(mode === 'refresh' ? fresh : null);
+			expect(all).toHaveBeenCalledTimes(mode === 'refresh' ? 2 : 3);
+		}
+	);
+});

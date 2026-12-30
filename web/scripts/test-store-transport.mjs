@@ -47,6 +47,22 @@ try {
 	});
 	// Distinct HTTP requests must await only their own I/O, even when sharing
 	// a completed metadata result. Node tests cannot enforce this Workers rule.
+	const base = await mf.ready;
+	assert.equal(await (await fetch(new URL('/candidate-setup', base))).json(), true);
+	const candidates = await Promise.all(
+		Array.from({ length: 24 }, async (_, i) =>
+			(await fetch(new URL('/candidate?hash=' + i, base))).json()
+		)
+	);
+	assert.deepEqual(
+		candidates,
+		Array.from({ length: 24 }, (_, i) => [(i % 2) + 1])
+	);
+	const statements = await (await fetch(new URL('/candidate-count', base))).json();
+	assert.ok(
+		statements > 0 && statements <= 4,
+		`expected batching across requests, got ${statements} statements`
+	);
 	const hedgedUrl = new URL('/hedged-read', await mf.ready);
 	const hedged = await Promise.all(Array.from({ length: 6 }, () => fetch(hedgedUrl)));
 	assert.deepEqual(

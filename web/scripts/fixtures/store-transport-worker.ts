@@ -6,6 +6,7 @@ import { readAll, type ExecutionContext } from '../../src/lib/server/cache/platf
 import { ReadCoalescer } from '../../src/lib/server/cache/read-coalescer';
 import { serveTouch, touchViaStore } from '../../src/lib/server/cache/metadata';
 import { GcPacer, pacedGcDatabase } from '../../src/lib/server/cache/gc-pacing';
+import { batchCandidates } from '../../src/lib/server/cache/candidate-batch';
 import { hedgedReplicaRead } from '../../src/lib/server/cache/read-hedge';
 import type { D1Database } from '@cloudflare/workers-types';
 
@@ -13,6 +14,9 @@ const coalesced = new ReadCoalescer<number>();
 let fills = 0;
 let touchProbes = 0;
 let touchWrites = 0;
+let arrivals = 0;
+const candidatePacer = new GcPacer();
+const countedBindings = new WeakMap<D1Database, D1Database>();
 const hedgeStarts: number[] = [];
 let hedgeActive = 0,
 	maxHedgeActive = 0,
@@ -127,6 +131,40 @@ export default {
 				(await serveLargeNarRange(request, fakeEnv, fakeCtx, 'fixture')) ??
 				new Response('not a range', { status: 500 })
 			);
+		}
+		if (url.pathname === '/candidate-setup') {
+			const db = env.ATTIC_DB;
+			await db.exec(
+				'CREATE TABLE cache (id INTEGER PRIMARY KEY, name TEXT, priority INTEGER, is_public INTEGER, deleted_at TEXT)'
+			);
+			await db.exec('CREATE TABLE object (cache_id INTEGER, store_path_hash TEXT)');
+			await db.exec("INSERT INTO cache VALUES (1,'public',40,1,NULL),(2,'private',40,0,NULL)");
+			await db.batch(
+				Array.from({ length: 24 }, (_, i) =>
+					db.prepare('INSERT INTO object VALUES (?,?)').bind((i % 2) + 1, String(i))
+				)
+			);
+			return Response.json(true);
+		}
+		if (url.pathname === '/candidate-count') return Response.json(candidatePacer.totals.statements);
+		if (url.pathname === '/candidate') {
+			// Align arrivals without sharing request-owned promises. This tests
+			// batching efficiency independently of the host HTTP scheduler.
+			arrivals++;
+			const deadline = Date.now() + 3000;
+			while (arrivals < 24 && Date.now() < deadline)
+				await new Promise((resolve) => setTimeout(resolve, 1));
+			let db = countedBindings.get(env.ATTIC_DB);
+			if (!db) {
+				db = pacedGcDatabase(env.ATTIC_DB, candidatePacer);
+				countedBindings.set(env.ATTIC_DB, db);
+			}
+			const rows = await batchCandidates(
+				db,
+				url.searchParams.get('hash')!,
+				ctx as unknown as ExecutionContext
+			);
+			return Response.json(rows.map((row) => row.id));
 		}
 		if (url.pathname === '/gc-pacing') {
 			const pacer = new GcPacer();

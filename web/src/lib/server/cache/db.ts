@@ -1657,6 +1657,27 @@ export async function cachesWithStorePathHash(
 	return results;
 }
 
+/** Same membership semantics as cachesWithStorePathHash. Keep the
+ * grouping key internal: candidate envelopes must not expose other hashes. */
+export async function cachesWithStorePathHashes(db: D1Database, hashes: string[]) {
+	const { results } = await dbAll<LiveCacheRow & { store_path_hash: string }>(
+		db
+			.prepare(
+				`SELECT o.store_path_hash, c.id, c.name, c.priority, c.is_public FROM object o
+		 JOIN cache c ON c.id = o.cache_id
+		 WHERE o.store_path_hash IN (${hashes.map(() => '?').join(',')}) AND c.deleted_at IS NULL`
+			)
+			.bind(...hashes)
+	);
+	const grouped = new Map<string, LiveCacheRow[]>();
+	for (const { store_path_hash, ...row } of results) {
+		const rows = grouped.get(store_path_hash) ?? [];
+		rows.push(row);
+		grouped.set(store_path_hash, rows);
+	}
+	return grouped;
+}
+
 /** Live caches referencing a NAR by hash (raw or sha256:-prefixed). */
 export async function cachesWithNarHash(
 	db: D1Database,

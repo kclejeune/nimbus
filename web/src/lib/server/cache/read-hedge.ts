@@ -13,15 +13,27 @@ const HEDGE_LEASE_MS = 60_000;
 const HEDGE_POLL_MS = 250;
 let active: { deadline: number } | undefined;
 let nextAllowed = 0;
+let lastPoorAt = -Infinity;
+const STREAK_MS = 30_000;
+const STALL_MS = 1_750;
+let cooldownUntil = 0;
+const COOLDOWN_MS = 5000;
 
 /** Why a speculative primary read must wait now, and how long to poll. */
 function admissionWait(
 	now: number,
+	startedAt: number,
 	replicaError?: unknown
-): { reason: 'active' | 'rate' | 'overload'; delay: number } | null {
+): { reason: 'active' | 'rate' | 'overload' | 'cooldown'; delay: number } | null {
 	if (active && active.deadline > now) return { reason: 'active', delay: HEDGE_POLL_MS };
 	if (now < nextAllowed)
 		return { reason: 'rate', delay: Math.min(nextAllowed - now, HEDGE_POLL_MS) };
+	// Suppress speculation only. A failed replica still needs failover.
+	if (replicaError === undefined && now < cooldownUntil && now - startedAt < STALL_MS)
+		return {
+			reason: 'cooldown',
+			delay: Math.min(cooldownUntil - now, STALL_MS - (now - startedAt), HEDGE_POLL_MS)
+		};
 	// Overload failures also back off; connection failures still fail over.
 	const overload = replicaError !== undefined && !isD1Overload(replicaError) ? 0 : d1HedgeDelay();
 	if (overload > 0) return { reason: 'overload', delay: Math.min(overload, HEDGE_POLL_MS) };
@@ -68,7 +80,8 @@ async function hedgedRead<T>(
 		if (first && (isResourceWindowError(first.error) || !isTransientD1Error(first.error, true)))
 			throw first.error;
 		const now = Date.now();
-		const wait = admissionWait(now, first?.error);
+		if (budget.isClosed) throw new Error('Read group already completed');
+		const wait = admissionWait(now, startedAt, first?.error);
 		if (!wait) break;
 		if (!logged.has(wait.reason)) {
 			logged.add(wait.reason);
@@ -95,10 +108,27 @@ async function hedgedRead<T>(
 	nextAllowed = primaryStartedAt + HEDGE_INTERVAL_MS;
 	const reason = first ? 'error' : 'slow';
 	const replicaOverloaded = !!first && !first.ok && isD1Overload(first.error);
+	// Count a failed primary before releasing its lease. Its replica may
+	// finish after another race has already started, or never finish.
+	let recorded = false;
+	function recordRace(poor: boolean) {
+		if (recorded || reason !== 'slow' || nextAllowed !== primaryStartedAt + HEDGE_INTERVAL_MS)
+			return;
+		recorded = true;
+		const now = Date.now();
+		if (!poor) {
+			lastPoorAt = -Infinity;
+			cooldownUntil = 0;
+			return;
+		}
+		if (now - lastPoorAt < STREAK_MS) cooldownUntil = now + COOLDOWN_MS;
+		lastPoorAt = now;
+	}
 	let primaryMs: number | undefined;
 	const primary = settled(Promise.resolve().then(() => read(primarySession(db))))
 		.then((result) => {
 			primaryMs = Date.now() - primaryStartedAt;
+			if (!result.ok || primaryMs >= HEDGE_AFTER_MS) recordRace(true);
 			return result;
 		})
 		.finally(() => {
@@ -112,6 +142,7 @@ async function hedgedRead<T>(
 			primary.then((r) => ({ source: 'primary' as const, value: valueOf(r) }))
 		]);
 		winner = result.source;
+		recordRace(winner === 'replica');
 		if (
 			winner === 'primary' &&
 			!replicaOverloaded &&
@@ -133,6 +164,7 @@ async function hedgedRead<T>(
 				reason,
 				replicaOverloaded,
 				admissionMs,
+				cooldownMs: Math.max(0, cooldownUntil - Date.now()),
 				hedgeAfterMs: primaryStartedAt - startedAt,
 				primaryMs,
 				readRetries: budget.used,

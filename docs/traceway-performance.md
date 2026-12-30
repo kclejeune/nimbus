@@ -155,13 +155,40 @@ are pressure too, and share the same cooldown and retry classification.
 `nimbus.d1_hedge` now records `admissionMs`, `hedgeAfterMs` and `primaryMs`,
 separating time waiting for admission from the successful database call.
 
+Two consecutive primary losses, failures or responses taking at least 500 ms
+within 30 seconds trigger a five-second cooldown per isolate. During cooldown,
+a pending replica waits 1.75 seconds before a speculative read becomes eligible.
+Explicit overload backoff and active leases still apply.
+Check `nimbus.d1_hedge.cooldownMs` and `nimbus.d1_hedge_wait` with
+`reason=cooldown`. A faster primary win clears the streak. Failed replica
+reads remain eligible for failover under the existing admission limits.
+
+For fresh path lookups, compare `nimbus.candidate_batch.size` (distinct
+hashes per query) and `queueMs` (time before dispatch) against `ms` (time
+until the winning result). Use only `sampled=true` for the random 5% sample.
+Slow and failed batches are also logged outside that sample. Each isolate
+collects up to 32 hashes over 3 ms. A size of one means no savings. Count
+`nimbus.candidate_batch_fallback` separately for stalled groups and check
+hedges and retries before estimating actual D1 statement volume. After 2.2 s,
+a stalled group can spend one retry on a shared replica rescue if D1 pressure
+allows. The group reports one outcome with `source` and `readRetries`.
+When `timedOut` is true, `source` identifies the preserved failure or
+`timeout` if neither attempt returned an error.
+For sampled groups, `nimbus.candidate_batch_follower.pickupMs` measures the
+delay between publication and each follower observing the result.
+
 Slow cache-row lookups also emit `nimbus.cache_lookup` after 500 ms, with the
 cache name, elapsed time, result (`found`, `missing`, `error`) and whether this
 caller ran the loader (`loaded`) or waited for a shared result. Correlate these
 with D1 spans and hedge events: a Nov 18 lookup spent 7.1 seconds in D1 despite
-0.39 ms of SQL, and both attempts were served by the primary. The 30-second
-visibility memo and its invalidation rules remain unchanged; these diagnostics
-do not justify serving expired authorization data or issuing a third read.
+0.39 ms of SQL, and both attempts were served by the primary. A hit after a randomized
+20–25 seconds can start one background refresh. Track
+`nimbus.cache_refresh` by cache and result. When the caller supplies a backend
+admission check, the refresh charges the triggering client. An
+`admission_failed` result means the refresh stopped before D1. A failed
+refresh leaves the original
+30-second expiry intact. A discarded refresh lost a race with expiry,
+invalidation or replacement and cannot restore the old visibility.
 
 A controlled timer fixture compared six concurrent 2.5-second replica reads
 with 31 ms primary reads. The old policy's median and last completion were

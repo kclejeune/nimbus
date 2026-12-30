@@ -1,4 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types';
+import { batchCandidates } from './candidate-batch';
 import * as db from './db';
 import { AdmissionError, CLIENT_IP_HEADER, requireBackendReadBudget } from './admission';
 import type { ExecutionContext } from './platform';
@@ -9,6 +10,7 @@ import { AsyncMemo } from './async-memo';
 import { ReadCoalescer } from './read-coalescer';
 import { measure, candidateMetadata } from './latency';
 import {
+	isStoreRecoveryBypassed,
 	cancelStoreBody,
 	readBestEffortViaStore,
 	readStoreMetadata,
@@ -177,9 +179,12 @@ export function readFreshCandidates(
 	ctx?: ExecutionContext
 ): Promise<{ rows: db.LiveCacheRow[]; filledAt: number }> {
 	return candidateFills.get(`${kind}:${stripSha256(hash)}`, async () => ({
-		rows: await hedgedReplicaRead(env.ATTIC_DB, ctx, (session) =>
-			readCandidateRows(session, kind, hash)
-		),
+		rows:
+			kind === 'path' && ctx && !isStoreRecoveryBypassed()
+				? await batchCandidates(env.ATTIC_DB, hash, ctx)
+				: await hedgedReplicaRead(env.ATTIC_DB, ctx, (session) =>
+						readCandidateRows(session, kind, hash)
+					),
 		filledAt: Date.now()
 	}));
 }
