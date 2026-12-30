@@ -29,7 +29,7 @@ import { AdmissionError, requireBackendReadBudget, takeBudget, takeBudgetUnits }
 import type { D1PreparedStatement } from '@cloudflare/workers-types';
 import { validateUpstreamUrl } from './upstream-url';
 import { internalJson, internalRequest, remainingFreshMs } from './metadata';
-import { readStoreMetadata } from './store-transport';
+import { readStoreMetadata, STORE_METADATA_HEADER_TIMEOUT_MS } from './store-transport';
 
 type Env = App.Platform['env'];
 type D1 = Env['ATTIC_DB'];
@@ -1004,7 +1004,10 @@ export const UPSTREAM_CONFIG_TAG = 'upstream-config';
 type ConfigWire = Omit<UpstreamConfig, 'overrides'> & {
 	overrides: [number, [number, string][]][];
 };
-const configFills = new ReadCoalescer<UpstreamConfig>('upstreamConfig');
+const configFills = new ReadCoalescer<UpstreamConfig>(
+	'upstreamConfig',
+	STORE_METADATA_HEADER_TIMEOUT_MS - 1000
+);
 /** Fills read D1 rather than an older isolate memo. As with other edge
  * entries, replica lag and in-flight fills can still race a purge.
  * No stale-on-error for trust configuration. */

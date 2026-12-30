@@ -13,6 +13,9 @@ class ReadRetryBudget {
 	get remainingMs(): number {
 		return this.closed ? 0 : Math.max(0, this.until - Date.now());
 	}
+	get retryWindowMs(): number {
+		return this.left > 0 ? this.remainingMs : 0;
+	}
 	get used(): number {
 		return READ_RETRIES - this.left;
 	}

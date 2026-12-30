@@ -41,7 +41,11 @@ export class AsyncMemo<V> {
 			this.loads.delete(key);
 		}
 	}
-	async get(key: string, load: () => Promise<V>, ttl?: (value: V) => number): Promise<V> {
+	async get(
+		key: string,
+		load: (renew: (until: number) => void) => Promise<V>,
+		ttl?: (value: V) => number
+	): Promise<V> {
 		let interval = 5;
 		let waitedOn: { slot: Slot<V>; lease: Lease<V> } | undefined;
 		for (;;) {
@@ -78,7 +82,10 @@ export class AsyncMemo<V> {
 			}
 			slot.lease = marker;
 			try {
-				const result = await load();
+				const result = await load((until) => {
+					if (slot.lease === marker && !slot.cleared)
+						marker.deadline = Math.min(until, Date.now() + this.leaseMs);
+				});
 				if (this.loads.get(key) === slot && slot.lease === marker) {
 					const ms = ttl?.(result);
 					if (ms === undefined || ms > 0) this.values.set(key, result, ms);

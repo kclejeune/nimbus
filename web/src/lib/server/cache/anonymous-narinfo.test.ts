@@ -764,3 +764,23 @@ it('recovers membership at the loopback deadline without joining an abandoned ca
 		vi.useRealTimers();
 	}
 });
+
+it('takes over abandoned membership before the metadata deadline', async () => {
+	vi.useFakeTimers();
+	try {
+		const hash = freshHash();
+		const request = internalRequest(env, `/_meta/path/${hash}`);
+		const read = vi.spyOn(db, 'cachesWithStorePathHash').mockReturnValueOnce(new Promise(() => {}));
+		void serveCandidates(request, env, 'path', hash);
+		await vi.advanceTimersByTimeAsync(1);
+		vi.clearAllTimers(); // Simulate cancellation of the leader timers.
+		const received = vi.fn();
+		const follower = serveCandidates(request, env, 'path', hash).then(received);
+		await vi.advanceTimersByTimeAsync(2200);
+		expect(read).toHaveBeenCalledTimes(2);
+		expect(received).toHaveBeenCalledOnce();
+		await follower;
+	} finally {
+		vi.useRealTimers();
+	}
+});

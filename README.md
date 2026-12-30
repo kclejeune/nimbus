@@ -136,7 +136,7 @@ subcommand. The exceptions:
 | Runs on            | any host; NixOS module, OCI images                                           | Cloudflare Workers Paid                                                     |
 | Metadata / storage | PostgreSQL or SQLite; S3-compatible or local disk                            | D1; R2                                                                      |
 | Chunking           | FastCDC 16/64/256 KiB, configurable                                          | FastCDC 2/8/16 MiB, fixed; chunks are not shared with an attic store        |
-| Large uploads      | one streaming PUT                                                            | chunked from 64 MiB, sending only missing chunks                            |
+| Large uploads      | one streaming PUT                                                            | chunked from 8 MiB on zstd-capable servers, 64 MiB otherwise                |
 | Compression        | server-wide zstd, brotli, xz, or none                                        | per-cache zstd, gzip, or none                                               |
 | Garbage collection | per-object expiry, off by default                                            | closure-aware, by age and size, with pins                                   |
 | Path removal       | none                                                                         | closure-safe `cache rm`                                                     |
@@ -166,6 +166,7 @@ nimbus gc --dry-run                                    # preview (or run) server
 nimbus repair mycache                                  # plan uploads of missing closure dependencies
 nimbus repair mycache --apply                          # upload dependencies still in this machine's store
 nimbus purge mycache                                   # plan removal of broken paths and their dependents
+nimbus purge mycache --reference HASH                  # review one missing dependency from a GC warning
 nimbus purge mycache --apply                           # remove the still-broken, unprotected paths
 nimbus whoami                                          # decode the configured token
 nimbus wai                                             # alias for whoami
@@ -262,6 +263,11 @@ coordinator if rate limited or interrupted; NAR and chunk storage is reclaimed
 by later GC. A single reviewed purge group is bounded to 10,000 affected paths;
 larger groups are split by missing dependency when possible.
 
+To review a GC warning, pass its 32-character dependency hash to
+`nimbus purge mycache --reference HASH`. Keep the same flag when applying
+the scoped plan. Omitting it selects the entire cache. Prefer restoring the
+missing path with `nimbus repair` on a machine that still has it.
+
 Automatic broken-closure cleanup is disabled by default for every cache. Enable
 it in cache settings or with `nimbus cache configure mycache
 --purge-broken-after-days 7`; use `-1` to disable it. The delay must be 1–3650
@@ -288,10 +294,16 @@ machine that can restore them.
 
 `push` resolves closures with `nix path-info`, skips paths the server
 already has or can fetch from its upstreams (`--ignore-upstream-cache-filter`
-disables the upstream check), and uploads raw NARs for the server to
-compress. NARs of 64 MiB or more are instead cut with the server's FastCDC
-boundaries, zstd-compressed locally, and uploaded chunk by chunk, skipping
-chunks the server has. `push` accepts attic's flags (`--stdin`,
+disables the upstream check). If the server advertises zstd uploads, the CLI
+compresses NARs below 8 MiB locally and uses FastCDC for larger NARs. Otherwise
+the cutoff is 64 MiB and smaller uploads use raw NARs. Chunked uploads send
+only missing chunks, compressed locally. Servers advertising
+`X-Nimbus-Chunk-Upload: proofs-v1` must support chunk receipts. A missing
+chunk endpoint or incompatible proof response fails the upload on these
+servers. Older servers retain the raw fallback below 100 MiB.
+
+API requests identify the client with `User-Agent: nimbus/<version>` and a
+build revision when available. `push` accepts attic's flags (`--stdin`,
 `--no-closure`, `--jobs`, `--ignore-upstream-cache-filter`), so it can replace
 `attic push` in existing tooling.
 

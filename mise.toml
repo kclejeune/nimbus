@@ -43,9 +43,9 @@ run = ["npm run build"]
 
 [tasks.build-cli]
 description = "Build the nimbus binary"
-sources = ["**/*.go", "go.mod", "go.sum"]
+sources = ["**/*.go", "go.mod", "go.sum", "VERSION"]
 outputs = ["build/nimbus"]
-run = ["go build -o build/nimbus ./cmd/nimbus"]
+run = ['go build -ldflags "-X main.version=$(cat VERSION)" -o build/nimbus ./cmd/nimbus']
 
 [tasks.build]
 description = "build the world"

@@ -7,6 +7,7 @@ const account =
 	'D1_ERROR: Your account is generating too much load on D1 DBs. Please back off and try again later.';
 it.each([
 	account,
+	'Too many resources consumed within a 10 second window',
 	'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.',
 	'D1_ERROR: Requests queued for too long.'
 ])('recognizes pressure consistently across read recovery and GC: %s', (message) => {

@@ -20,31 +20,36 @@ import (
 	"github.com/kclejeune/nimbus/internal/fanout"
 )
 
+// UserAgent is set once by the CLI before starting any requests.
+var UserAgent = "nimbus/dev"
+
+type uploadCapabilities struct{ zstd, chunks bool }
+
 type Client struct {
 	endpoint     string
 	token        string
 	hc           *http.Client
 	uploads      uploadGate
-	zstdUploadMu sync.RWMutex
-	zstdUpload   map[string]bool
+	capMu        sync.RWMutex
+	capabilities map[string]uploadCapabilities
 }
 
 // SupportsZstdUpload reports whether the server advertised client-side zstd
 // support on PUT /_api/v1/upload-path for cache during GetMissingPaths.
 func (c *Client) SupportsZstdUpload(cache string) bool {
-	c.zstdUploadMu.RLock()
-	ok := c.zstdUpload[cache]
-	c.zstdUploadMu.RUnlock()
-	return ok
+	return c.uploadCapabilities(cache).zstd
 }
 
-func (c *Client) setZstdUpload(cache string, supported bool) {
-	c.zstdUploadMu.Lock()
-	if c.zstdUpload == nil {
-		c.zstdUpload = make(map[string]bool)
-	}
-	c.zstdUpload[cache] = supported
-	c.zstdUploadMu.Unlock()
+// SupportsChunks reports explicit support for proof-bearing chunk uploads.
+// Older Workers can still be probed when no capability was advertised.
+func (c *Client) SupportsChunks(cache string) bool {
+	return c.uploadCapabilities(cache).chunks
+}
+
+func (c *Client) uploadCapabilities(cache string) uploadCapabilities {
+	c.capMu.RLock()
+	defer c.capMu.RUnlock()
+	return c.capabilities[cache]
 }
 
 func New(endpoint, token string) *Client {
@@ -271,6 +276,7 @@ func (c *Client) newRequest(
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", UserAgent)
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
@@ -397,12 +403,13 @@ func (c *Client) GetMissingPaths(
 	ignoreUpstreamFilter bool,
 ) ([]string, error) {
 	var missing []string
+	caps := uploadCapabilities{zstd: true}
 	for round := 0; ; round++ {
 		var roundMissing []string
 		var deferred []string
 		for start := 0; start < len(hashes); start += missingPathsBatch {
 			batch := hashes[start:min(start+missingPathsBatch, len(hashes))]
-			m, d, err := c.queryMissingPaths(ctx, cache, batch, ignoreUpstreamFilter)
+			m, d, err := c.queryMissingPaths(ctx, cache, batch, ignoreUpstreamFilter, &caps)
 			if err != nil {
 				return nil, err
 			}
@@ -410,6 +417,14 @@ func (c *Client) GetMissingPaths(
 			deferred = append(deferred, d...)
 		}
 		if len(deferred) == 0 || round == deferredQueryRounds {
+			if len(hashes) > 0 {
+				c.capMu.Lock()
+				if c.capabilities == nil {
+					c.capabilities = make(map[string]uploadCapabilities)
+				}
+				c.capabilities[cache] = caps
+				c.capMu.Unlock()
+			}
 			return append(missing, roundMissing...), nil
 		}
 		isDeferred := make(map[string]bool, len(deferred))
@@ -431,6 +446,7 @@ func (c *Client) queryMissingPaths(
 	cache string,
 	hashes []string,
 	ignoreUpstreamFilter bool,
+	caps *uploadCapabilities,
 ) (missing, deferred []string, err error) {
 	body := map[string]any{"cache": cache, "store_path_hashes": hashes}
 	if ignoreUpstreamFilter {
@@ -454,7 +470,10 @@ func (c *Client) queryMissingPaths(
 		strings.TrimSpace(header.Get("X-Nimbus-Upload-Compression")),
 		"zstd",
 	)
-	c.setZstdUpload(cache, zstdSupported)
+	// During a rolling deploy any proof-aware response rules out a
+	// silent downgrade, even if a later batch hits an older Worker.
+	caps.chunks = caps.chunks || header.Get("X-Nimbus-Chunk-Upload") == "proofs-v1"
+	caps.zstd = caps.zstd && zstdSupported
 	return out.MissingPaths, out.DeferredPaths, nil
 }
 

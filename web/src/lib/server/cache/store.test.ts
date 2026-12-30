@@ -104,6 +104,24 @@ describe('store hardening', () => {
 		expect(rawRes.status).toBe(200);
 		expect(new Uint8Array(await rawRes.arrayBuffer())).toEqual(r2.get('nar/raw-key'));
 	});
+	it('shares overlapping narinfo object lookups but reloads after the fill', async () => {
+		const { db } = fixture;
+		const prepare = vi.spyOn(db, 'prepare');
+		try {
+			const env = { ATTIC_DB: db } as App.Platform['env'];
+			const read = () =>
+				serveStore(new Request(`https://cache.test/unknown/${'b'.repeat(32)}.narinfo`), env);
+			const queries = () =>
+				prepare.mock.calls.filter(([sql]) => sql.includes('SELECT o.id, o.store_path_hash'));
+			await Promise.all([read(), read(), read()]);
+			expect(queries()).toHaveLength(1);
+			await read();
+			expect(queries()).toHaveLength(2);
+		} finally {
+			prepare.mockRestore();
+		}
+	});
+
 	it('charges cold reads to the client the gateway stamped, before touching D1', async () => {
 		const prepare = vi.fn();
 		const keys: string[] = [];
@@ -202,7 +220,8 @@ describe('store hardening', () => {
 	async function streamResponse(
 		sizes: (number | null)[],
 		bodies: (ReadableStream | null)[],
-		cacheStatus = 200
+		cacheStatus = 200,
+		stalled?: (request: Request) => Promise<Response>
 	) {
 		const hash = 'b'.repeat(64);
 		const chunks = sizes.map((file_size, seq) => ({
@@ -217,6 +236,7 @@ describe('store hardening', () => {
 					fetch: async (request: Request) => {
 						const path = new URL(request.url).pathname;
 						if (path.startsWith('/_chunk/')) {
+							if (stalled && path.endsWith('%2F0')) return stalled(request);
 							if (cacheStatus !== 200)
 								return new Response('cache unavailable', { status: cacheStatus });
 							const key = decodeURIComponent(path.slice('/_chunk/'.length));
@@ -244,6 +264,86 @@ describe('store hardening', () => {
 			tasks
 		};
 	}
+
+	it.each(['headers', 'first byte'])(
+		'recovers a stalled chunk %s via R2 before the outer watchdog',
+		async (phase) => {
+			vi.useFakeTimers();
+			try {
+				let signal: AbortSignal | undefined;
+				const cancel = vi.fn();
+				const { response, tasks } = await streamResponse(
+					[null, 3],
+					[new Response('one').body!, new Response('two').body!],
+					200,
+					async (req) => {
+						signal = req.signal;
+						if (phase === 'headers') return new Promise<Response>(() => {});
+						return new Response(new ReadableStream({ cancel }));
+					}
+				);
+				const text = response.text();
+				await vi.advanceTimersByTimeAsync(5001);
+				expect(await text).toBe('onetwo');
+				expect(signal?.aborted).toBe(true);
+				if (phase === 'first byte') expect(cancel).toHaveBeenCalledOnce();
+				await Promise.all(tasks);
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+	);
+
+	it('does not bypass an explicit chunk cache refusal', async () => {
+		const { response, tasks } = await streamResponse(
+			[null, 3],
+			[new Response('one').body!, new Response('two').body!],
+			503
+		);
+		await expect(response.text()).rejects.toThrow('Chunk cache returned 503');
+		await Promise.all(tasks);
+	});
+
+	it('writes the first cached fragment once and pipes the remainder in order', async () => {
+		const source = new ReadableStream<Uint8Array>({
+			start(c) {
+				for (const n of [1, 2, 3]) c.enqueue(Uint8Array.of(n));
+				c.close();
+			}
+		});
+		const { response, tasks } = await streamResponse(
+			[null, 1],
+			[null, new Response(Uint8Array.of(4)).body!],
+			200,
+			async () => new Response(source)
+		);
+		expect(await response.bytes()).toEqual(Uint8Array.of(1, 2, 3, 4));
+		await Promise.all(tasks);
+	});
+
+	it('never replays a cached chunk after its first bytes escape', async () => {
+		let sent = false;
+		const broken = new ReadableStream<Uint8Array>(
+			{
+				pull(c) {
+					if (sent) c.error(new Error('partial cached chunk'));
+					else {
+						sent = true;
+						c.enqueue(new Uint8Array([42]));
+					}
+				}
+			},
+			{ highWaterMark: 0 }
+		);
+		const { response, tasks } = await streamResponse(
+			[null, 3],
+			[new Response('one').body!, new Response('two').body!],
+			200,
+			async () => new Response(broken)
+		);
+		await expect(response.text()).rejects.toThrow('partial cached chunk');
+		await Promise.all(tasks);
+	});
 
 	it('enforces the compressed total for cacheable multi-chunk responses', async () => {
 		const { response, tasks } = await streamResponse(

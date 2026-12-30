@@ -193,3 +193,107 @@ func TestPurgeParallelPlanningPreservesOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestScopedPurgePlan(t *testing.T) {
+	hash := strings.Repeat("a", 32)
+	var out bytes.Buffer
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Hashes []string `json:"hashes"`
+		}
+		if err := json.NewDecoder(r.Body).
+			Decode(&body); err != nil ||
+			!reflect.DeepEqual(body.Hashes, []string{hash}) {
+			t.Errorf("unexpected request %v %v", body, err)
+		}
+		switch r.URL.Path {
+		case "/_api/v1/cache-integrity/test/check":
+			_ = json.NewEncoder(w).Encode(api.ReferenceStatus{Missing: []string{hash}})
+		case "/_api/v1/cache-integrity/test/purge-plan":
+			_ = json.NewEncoder(w).
+				Encode(api.PurgePlan{Objects: []api.PurgeTarget{{ID: 1, NarID: 2, Hash: hash, StorePath: "/nix/store/" + hash + "-test"}}})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	r := closurePurger{reference: hash, cache: "test", client: api.New(server.URL, ""), out: &out}
+	if err := r.run(
+		t.Context(),
+		false,
+	); err != nil ||
+		!strings.Contains(out.String(), "1 paths to remove") {
+		t.Fatalf("%v %s", err, out.String())
+	}
+}
+
+func TestScopedApply(t *testing.T) {
+	hash := strings.Repeat("a", 32)
+	if referenceHash.MatchString("") || referenceHash.MatchString(hash+"a") ||
+		referenceHash.MatchString(strings.Repeat("e", 32)) ||
+		!referenceHash.MatchString(hash) {
+		t.Fatal("invalid hash validation")
+	}
+	for _, status := range []string{"missing", "unverified", "covered"} {
+		t.Run(status, func(t *testing.T) {
+			var out bytes.Buffer
+			applied := false
+			server := httptest.NewServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body struct {
+						Hashes  []string          `json:"hashes"`
+						Targets []api.PurgeTarget `json:"targets"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					if !strings.HasSuffix(r.URL.Path, "/purge-replay") &&
+						!reflect.DeepEqual(body.Hashes, []string{hash}) {
+						t.Error(body.Hashes)
+					}
+					if strings.HasSuffix(r.URL.Path, "/check") {
+						_ = json.NewEncoder(w).Encode(map[string][]string{status: {hash}})
+						return
+					}
+					if status != "missing" {
+						t.Errorf("unexpected %s", r.URL.Path)
+					}
+					switch r.URL.Path {
+					case "/_api/v1/cache-integrity/test/purge-plan":
+						_ = json.NewEncoder(w).
+							Encode(api.PurgePlan{Objects: []api.PurgeTarget{{ID: 1, NarID: 1, Hash: hash, StorePath: "/nix/store/" + hash + "-one"}, {ID: 2, NarID: 2, Hash: hash, StorePath: "/nix/store/" + hash + "-two", Blocked: 1}}})
+					case "/_api/v1/cache-integrity/test/purge-replay":
+						fmt.Fprint(w, "{}")
+					case "/_api/v1/cache-integrity/test/purge-apply":
+						if len(body.Targets) != 1 || body.Targets[0].ID != 1 {
+							t.Error(body.Targets)
+						}
+						applied = true
+						fmt.Fprint(w, `{"removed":1}`)
+					default:
+						t.Error(r.URL.Path)
+					}
+				}),
+			)
+			defer server.Close()
+			r := closurePurger{
+				reference: hash,
+				cache:     "test",
+				client:    api.New(server.URL, ""),
+				out:       &out,
+			}
+			err := r.run(t.Context(), true)
+			if status == "unverified" {
+				if err == nil || !strings.Contains(err.Error(), "could not be verified") ||
+					applied {
+					t.Fatalf("%v %s", err, out.String())
+				}
+				return
+			}
+			if err != nil || applied != (status == "missing") || out.Len() == 0 ||
+				(status == "covered" && !strings.Contains(out.String(), "not reported missing")) {
+				t.Fatalf("%v %s", err, out.String())
+			}
+		})
+	}
+}

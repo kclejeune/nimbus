@@ -6,12 +6,10 @@ import { isD1Overload, noteD1Overload } from './d1-pressure';
 export const GC_WINDOW_MS = 10_000;
 export const GC_SQL_BUDGET_MS = 500;
 export const GC_WRITE_BUDGET_ROWS = 1_000;
-const RESOURCE_WINDOW_ERROR = /too many resources consumed within a 10 second window/i;
 const pacers = new WeakMap<D1Database, GcPacer>();
 export type GcBudget = 'sql' | 'writes' | 'deadline';
 
-export const isGcResourceError = (error: unknown): boolean =>
-	RESOURCE_WINDOW_ERROR.test(String(error)) || isD1Overload(error);
+export const isGcResourceError = isD1Overload;
 
 /** Jittered wait for D1's resource window to clear. */
 export const gcResourceDelayMs = (): number => GC_WINDOW_MS + Math.random() * 5_000;

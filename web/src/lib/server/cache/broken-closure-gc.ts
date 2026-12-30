@@ -12,6 +12,7 @@ type State = {
 	upstream_config: string;
 	after_hash: string;
 	purge_after_hash: string;
+	deferred_hashes: string | null;
 };
 const MAX_REFERENCES = 64;
 const MAX_LIVE_PROBES = 200;
@@ -30,6 +31,7 @@ export interface BrokenGcProgress {
 		plans: number;
 		remaining: number;
 		inFlight?: boolean;
+		deferredHashes?: string[];
 		stats: ReturnType<typeof emptyStats>;
 	};
 }
@@ -93,6 +95,7 @@ export async function runBrokenClosureGc(
        ON CONFLICT(cache_id) DO UPDATE SET
        after_hash=CASE WHEN policy_days=excluded.policy_days AND upstream_config=excluded.upstream_config THEN after_hash ELSE '' END,
        purge_after_hash=CASE WHEN policy_days=excluded.policy_days AND upstream_config=excluded.upstream_config THEN purge_after_hash ELSE '' END,
+       deferred_hashes=CASE WHEN policy_days=excluded.policy_days AND upstream_config=excluded.upstream_config THEN deferred_hashes END,
        policy_days=excluded.policy_days,upstream_config=excluded.upstream_config,last_run_at=excluded.last_run_at`
 						)
 						.bind(cache.id, cache.days, config, now)
@@ -110,12 +113,17 @@ export async function runBrokenClosureGc(
 					MAX_REFERENCES,
 					Math.max(1, Math.floor(MAX_LIVE_PROBES / Math.max(1, upstreams.length)))
 				);
+				// Charge FIFO deferrals against rechecks, never against discovery.
+				// Only freshly verified entries can become eligible again.
+				const slots = Math.floor(limit / 2);
+				const deferred: string[] = JSON.parse(state.deferred_hashes ?? '[]');
+				const priority = deferred.slice(0, slots);
 				const tracked = await dbAll<{ ref_hash: string }>(
 					db
 						.prepare(
-							'SELECT ref_hash FROM broken_reference WHERE cache_id=?1 ORDER BY last_checked_at,ref_hash LIMIT ?2'
+							'SELECT ref_hash FROM broken_reference WHERE cache_id=?1 AND ref_hash NOT IN (SELECT value FROM json_each(?3)) ORDER BY last_checked_at,ref_hash LIMIT ?2'
 						)
-						.bind(cache.id, Math.floor(limit / 2))
+						.bind(cache.id, slots - priority.length, JSON.stringify(priority))
 				);
 				let page;
 				while (true) {
@@ -144,6 +152,7 @@ export async function runBrokenClosureGc(
 				}
 				const hashes = [
 					...new Set([
+						...priority,
 						...tracked.results.map((r) => r.ref_hash),
 						...page.references.map((r) => r.hash)
 					])
@@ -202,7 +211,24 @@ export async function runBrokenClosureGc(
 					...due.filter((r) => r.ref_hash > state.purge_after_hash),
 					...due.filter((r) => r.ref_hash <= state.purge_after_hash)
 				].map((r) => [r.ref_hash]);
+				const ready = new Set(due.map((r) => r.ref_hash));
+				const retained = deferred.filter((h, i) => i >= slots || ready.has(h));
+				// Drop expired or recovered hints only. Keep ready ones durable
+				// until their own plan commits, including across interrupted runs.
+				if (retained.length !== deferred.length)
+					await dbRun(
+						db
+							.prepare(
+								'UPDATE broken_purge_state SET deferred_hashes=?2 WHERE cache_id=?1 AND policy_days=?3 AND upstream_config=?4'
+							)
+							.bind(cache.id, JSON.stringify(retained), cache.days, config)
+					);
+				for (const h of priority.reverse()) {
+					const index = queue.findIndex(([hash]) => hash === h);
+					if (index > 0) queue.unshift(...queue.splice(index, 1));
+				}
 				return {
+					deferredHashes: retained,
 					config,
 					days: cache.days,
 					checkedAt: started,
@@ -218,7 +244,7 @@ export async function runBrokenClosureGc(
 		} else stats = pending.stats;
 		const queue = pending.queue;
 
-		let purgeAfter = '';
+		const deferredHashes = (pending.deferredHashes ??= []);
 		while (
 			queue.length &&
 			pending.plans < MAX_PLAN_QUERIES &&
@@ -277,13 +303,29 @@ export async function runBrokenClosureGc(
 			await gcWorkUnit(db, async () => {
 				pending!.inFlight = true;
 				const plan = await purgePlan(db, cache.id, references, 0, cache.days);
-				purgeAfter = references[0];
-				if (plan.next_cursor !== null || plan.objects.length > pending!.remaining) {
+				const priority = deferredHashes.includes(references[0]);
+				const next = deferredHashes.filter((h) => h !== references[0]);
+				if (plan.next_cursor !== null) {
 					stats.automatic_purge_deferred++;
 					console.warn(
-						'gc: automatic purge exceeds batch cap; use nimbus purge for a reviewed plan',
-						{ cache: cache.name, reference: references[0] }
+						'gc: automatic purge exceeds batch cap; review with nimbus purge --reference',
+						{
+							cache: cache.name,
+							reference: references[0],
+							eligibleAtLeast: plan.objects.length + 1,
+							limit: MAX_REMOVALS
+						}
 					);
+				} else if (plan.objects.length > pending!.remaining) {
+					// Keep looking for smaller groups within this pass's plan cap.
+					stats.automatic_purge_deferred++;
+					next.push(references[0]);
+					console.log('gc: broken closure deferred to a fresh budget', {
+						cache: cache.name,
+						reference: references[0],
+						eligible: plan.objects.length,
+						remaining: pending!.remaining
+					});
 				} else if (plan.objects.length && Date.now() - started < WALL_BUDGET_MS) {
 					const operationId = crypto.randomUUID();
 					const result = await applyPurge(
@@ -307,14 +349,24 @@ export async function runBrokenClosureGc(
 						removed: result.removed,
 						pendingPurge: result.pending_purge
 					});
-				} else if (plan.objects.length) stats.automatic_purge_deferred++;
+				} else if (plan.objects.length) {
+					stats.automatic_purge_deferred++;
+					if (priority) return;
+				}
 				await dbRun(
 					db
 						.prepare(
-							'UPDATE broken_purge_state SET purge_after_hash=?2 WHERE cache_id=?1 AND policy_days=?3 AND upstream_config=?4'
+							'UPDATE broken_purge_state SET purge_after_hash=COALESCE(?2,purge_after_hash),deferred_hashes=?5 WHERE cache_id=?1 AND policy_days=?3 AND upstream_config=?4'
 						)
-						.bind(cache.id, purgeAfter, cache.days, config)
+						.bind(
+							cache.id,
+							priority ? null : references[0],
+							cache.days,
+							config,
+							next.length ? JSON.stringify(next) : null
+						)
 				);
+				deferredHashes.splice(0, deferredHashes.length, ...next);
 			});
 			pending.inFlight = false;
 			queue.shift();

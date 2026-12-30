@@ -158,6 +158,7 @@ describe('attic client compatibility', () => {
 			body: { cache: 'compat', store_path_hashes: hashes }
 		});
 		expect(res.status).toBe(200);
+		expect(res.headers.get('X-Nimbus-Chunk-Upload')).toBe('proofs-v1');
 		expect(res.headers.get('X-Nimbus-Upload-Compression')).toBe('zstd');
 		const body = (await res.json()) as { missing_paths: string[] };
 		expect(new Set(body.missing_paths)).toEqual(new Set(hashes));
@@ -170,6 +171,7 @@ describe('attic client compatibility', () => {
 			body: { cache: 'plain', store_path_hashes: ['a'.repeat(32)] }
 		});
 		expect(res.status).toBe(200);
+		expect(res.headers.get('X-Nimbus-Chunk-Upload')).toBe('proofs-v1');
 		expect(res.headers.get('X-Nimbus-Upload-Compression')).toBeNull();
 	});
 

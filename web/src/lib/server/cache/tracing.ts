@@ -26,7 +26,8 @@ export function withRequestSpan<T>(
 	ctx: unknown,
 	template: string,
 	layer: 'gateway' | 'store',
-	fn: () => Promise<T>
+	fn: () => Promise<T>,
+	request?: Request
 ): Promise<T> {
 	const tracing = tracingOf(ctx);
 	if (
@@ -39,6 +40,23 @@ export function withRequestSpan<T>(
 	const annotate = (span?: Span) => {
 		span?.setAttribute('http.route', route);
 		span?.setAttribute('nimbus.layer', layer);
+		if (span && request && layer === 'gateway' && route.startsWith('/_api/')) {
+			const version = /^nimbus\/([a-zA-Z0-9.+_-]{1,80})(?: |$)/.exec(
+				request.headers.get('User-Agent') ?? ''
+			)?.[1];
+			if (version) span.setAttribute('nimbus.client_version', version);
+			if (template === 'PUT /_api/v1/upload-path') {
+				const bytes = request.headers.get('Content-Length');
+				const mode = request.headers.has('X-Nimbus-Nar-Compression')
+					? 'precompressed'
+					: bytes === null
+						? 'unknown'
+						: Number(bytes) >= 64 * 1024 * 1024
+							? 'large_raw'
+							: 'raw';
+				span.setAttribute('nimbus.upload_mode', mode);
+			}
+		}
 	};
 	const root = tracing?.getActiveSpan?.();
 	annotate(root);

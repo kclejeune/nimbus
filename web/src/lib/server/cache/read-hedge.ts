@@ -1,7 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import { isTransientD1Error, primarySession, readSession } from './db';
 import { sleep, withinMs, type ExecutionContext } from './platform';
-import { d1OverloadDelay, isD1Overload } from './d1-pressure';
+import { d1HedgeDelay, isD1Overload, isResourceWindowError } from './d1-pressure';
 import { d1ReadBudget, withD1ReadBudget } from './d1-read-budget';
 import { settled, valueOf } from './result';
 
@@ -23,8 +23,7 @@ function admissionWait(
 	if (now < nextAllowed)
 		return { reason: 'rate', delay: Math.min(nextAllowed - now, HEDGE_POLL_MS) };
 	// Overload failures also back off; connection failures still fail over.
-	const overload =
-		replicaError !== undefined && !isD1Overload(replicaError) ? 0 : d1OverloadDelay();
+	const overload = replicaError !== undefined && !isD1Overload(replicaError) ? 0 : d1HedgeDelay();
 	if (overload > 0) return { reason: 'overload', delay: Math.min(overload, HEDGE_POLL_MS) };
 	return null;
 }
@@ -40,7 +39,7 @@ function admissionWait(
  * promise is shared across requests; the losing read stays in its own waitUntil.
  * A pending replica rechecks admission rather than forfeiting its hedge for
  * the entire request when another read briefly owns the shared budget.
- * Explicit overload pauses speculative primary reads for two seconds after
+ * Overload pauses speculative reads for two seconds (ten on resource exhaustion) after
  * the latest rejection. Overload-driven failover waits within the read retry
  * window; connection failures remain eligible immediately. */
 export function hedgedReplicaRead<T>(
@@ -66,7 +65,8 @@ async function hedgedRead<T>(
 	const logged = new Set<string>();
 	while (true) {
 		if (first?.ok) return first.value;
-		if (first && !isTransientD1Error(first.error, true)) throw first.error;
+		if (first && (isResourceWindowError(first.error) || !isTransientD1Error(first.error, true)))
+			throw first.error;
 		const now = Date.now();
 		const wait = admissionWait(now, first?.error);
 		if (!wait) break;
@@ -118,7 +118,7 @@ async function hedgedRead<T>(
 			budget.used === 0 &&
 			primaryMs !== undefined &&
 			primaryMs <= FAST_PRIMARY_MS &&
-			d1OverloadDelay() === 0 &&
+			d1HedgeDelay() === 0 &&
 			nextAllowed === primaryStartedAt + HEDGE_INTERVAL_MS
 		)
 			nextAllowed = primaryStartedAt + FAST_HEDGE_INTERVAL_MS;

@@ -553,3 +553,17 @@ it('new account pressure overrides the faster admission earned by an earlier pri
 	bReplica.resolve('late B');
 	await Promise.all(tasks);
 });
+
+it('does not send an exhausted resource-window read to the primary', async () => {
+	const { db, ctx, withSession } = source();
+	const { withD1Retry } = await import('./db');
+	const failure = new Error(
+		'D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+	);
+	const query = vi.fn().mockRejectedValue(failure);
+	const failed = expect(hedge(db, ctx, () => withD1Retry(query))).rejects.toBe(failure);
+	await vi.advanceTimersByTimeAsync(5000);
+	await failed;
+	expect(query).toHaveBeenCalledTimes(2);
+	expect(withSession).toHaveBeenCalledTimes(1);
+});

@@ -29,6 +29,8 @@
       version =
         if lib.hasSuffix "-dev" baseVersion then
           "${baseVersion}+g${self.shortRev or self.dirtyShortRev or "dirty"}"
+        else if self ? dirtyShortRev then
+          "${baseVersion}+g${self.dirtyShortRev}"
         else
           baseVersion;
     in

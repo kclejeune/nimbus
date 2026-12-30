@@ -65,16 +65,19 @@ func TestUploadOneStrategies(t *testing.T) {
 	}
 	smallSum := sha256.Sum256(smallBytes)
 	for _, tc := range []struct {
-		name                        string
-		size                        int64
-		path, hash                  string
-		queryStatus                 int
-		oldProofs, chunked, wantErr bool
+		name                                                    string
+		size                                                    int64
+		path, hash                                              string
+		queryStatus                                             int
+		advertised, oldProofs, chunked, wantErr, rejectComplete bool
 	}{
 		{name: "small raw", size: int64(len(smallBytes)), path: small, hash: hex.EncodeToString(smallSum[:])},
 		{name: "64 MiB compressed with completion", size: 64 << 20, path: large, hash: largeHash, chunked: true},
 		{name: "64 MiB legacy raw fallback", size: 64 << 20, path: large, hash: largeHash, queryStatus: 404},
 		{name: "64 MiB legacy receipts fallback", size: 64 << 20, path: large, hash: largeHash, oldProofs: true},
+		{name: "advertised chunks cannot silently downgrade", size: 64 << 20, path: large, hash: largeHash, queryStatus: 404, advertised: true, wantErr: true},
+		{name: "advertised missing receipts", size: 64 << 20, path: large, hash: largeHash, advertised: true, oldProofs: true, wantErr: true},
+		{name: "advertised completion 405", size: 64 << 20, path: large, hash: largeHash, advertised: true, rejectComplete: true, wantErr: true},
 		{name: "permission errors do not fall back", size: 64 << 20, path: large, hash: largeHash, queryStatus: 403, wantErr: true},
 		// Metadata is sufficient to test the raw-limit guard; the unsupported
 		// server rejects the chunk query before checking the manifest size.
@@ -92,6 +95,9 @@ func TestUploadOneStrategies(t *testing.T) {
 					defer r.Body.Close()
 					w.Header().Set("Content-Type", "application/json")
 					switch {
+					case r.URL.Path == "/_api/v1/get-missing-paths":
+						w.Header().Set("X-Nimbus-Chunk-Upload", "proofs-v1")
+						_, _ = io.WriteString(w, `{"missing_paths":[]}`)
 					case r.URL.Path == "/_api/v1/upload-path/chunks":
 						queryCount++
 						if tc.queryStatus != 0 {
@@ -145,6 +151,10 @@ func TestUploadOneStrategies(t *testing.T) {
 							Encode(map[string]any{"ok": true, "proof": "receipt-" + hash})
 					case r.URL.Path == "/_api/v1/upload-path/chunks/complete":
 						completeCount++
+						if tc.rejectComplete {
+							w.WriteHeader(405)
+							return
+						}
 						var request struct {
 							Chunks  []api.ChunkDesc `json:"chunks"`
 							NarSize int64           `json:"nar_size"`
@@ -192,6 +202,16 @@ func TestUploadOneStrategies(t *testing.T) {
 			)
 			defer server.Close()
 			p := Pusher{Client: api.New(server.URL, "token"), Cache: "test"}
+			if tc.advertised {
+				if _, err := p.Client.GetMissingPaths(
+					t.Context(),
+					"test",
+					[]string{"a"},
+					false,
+				); err != nil {
+					t.Fatal(err)
+				}
+			}
 			_, err := p.uploadOne(
 				context.Background(),
 				nix.PathInfo{
@@ -207,7 +227,10 @@ func TestUploadOneStrategies(t *testing.T) {
 				t.Fatalf("upload error: %v", err)
 			}
 			if tc.wantErr {
-				if rawCount != 0 || completeCount != 0 {
+				if tc.advertised && !strings.Contains(err.Error(), "retry the push") {
+					t.Fatal(err)
+				}
+				if rawCount != 0 || (completeCount == 1) != tc.rejectComplete {
 					t.Fatal("error retried with a different upload protocol")
 				}
 				return

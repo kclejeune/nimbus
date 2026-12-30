@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 
 	"github.com/spf13/cobra"
@@ -16,6 +17,7 @@ import (
 
 func purgeCmd() *cobra.Command {
 	var apply bool
+	var reference string
 	cmd := &cobra.Command{
 		Use:   "purge [SERVER:]CACHE",
 		Short: "Plan removal of paths with confirmed missing closure dependencies",
@@ -34,7 +36,10 @@ Upstream verification may refresh the server's verdict cache while planning.`,
 			if err := requireToken(ref); err != nil {
 				return err
 			}
-			return (closurePurger{client: client, cache: ref.Cache, out: cmd.OutOrStdout(), progress: cmd.ErrOrStderr()}).run(
+			if cmd.Flags().Changed("reference") && !referenceHash.MatchString(reference) {
+				return fmt.Errorf("--reference requires one 32-character Nix store hash")
+			}
+			return (closurePurger{reference: reference, client: client, cache: ref.Cache, out: cmd.OutOrStdout(), progress: cmd.ErrOrStderr()}).run(
 				cmd.Context(),
 				apply,
 			)
@@ -42,10 +47,15 @@ Upstream verification may refresh the server's verdict cache while planning.`,
 	}
 	cmd.Flags().
 		BoolVar(&apply, "apply", false, "remove the still-broken, unprotected paths in the plan")
+	cmd.Flags().
+		StringVar(&reference, "reference", "", "limit the plan and any removal to dependents of this store hash")
 	return cmd
 }
 
+var referenceHash = regexp.MustCompile(`^[0123456789abcdfghijklmnpqrsvwxyz]{32}$`)
+
 type closurePurger struct {
+	reference     string
 	client        *api.Client
 	cache         string
 	out, progress io.Writer
@@ -123,13 +133,45 @@ func (r closurePurger) run(ctx context.Context, apply bool) error {
 	}
 	p := newMaintenanceProgress(progressOut)
 	defer p.close()
-	missing, unverified, err := scanReferences(ctx, r.client, r.cache, p)
-	if err != nil {
-		return err
-	}
-	hashes := make([]string, len(missing))
-	for i, path := range missing {
-		hashes[i] = nix.HashPart(path)
+	var hashes []string
+	var unverified []string
+	if r.reference != "" {
+		status, err := r.client.CheckReferences(ctx, r.cache, []string{r.reference})
+		if err != nil {
+			return err
+		}
+		if slices.Contains(status.Unverified, r.reference) {
+			if apply {
+				return fmt.Errorf(
+					"reference %s could not be verified, refusing to apply purge",
+					r.reference,
+				)
+			}
+			fmt.Fprintf(
+				r.out,
+				"Reference %s could not be verified. No paths selected.\n",
+				r.reference,
+			)
+			return nil
+		} else if slices.Contains(status.Missing, r.reference) {
+			hashes = []string{r.reference}
+		} else {
+			fmt.Fprintf(
+				r.out,
+				"Reference %s was not reported missing. Check the hash or whether coverage has been restored.\n",
+				r.reference,
+			)
+			return nil
+		}
+	} else {
+		missing, unknown, err := scanReferences(ctx, r.client, r.cache, p)
+		if err != nil {
+			return err
+		}
+		unverified = unknown
+		for _, path := range missing {
+			hashes = append(hashes, nix.HashPart(path))
+		}
 	}
 	const (
 		purgePlanBatch       = 100
@@ -154,7 +196,7 @@ func (r closurePurger) run(ctx context.Context, apply bool) error {
 	fmt.Fprintf(
 		r.out,
 		"Purge plan: %d confirmed missing dependencies; %d unverified dependencies excluded.\n",
-		len(missing),
+		len(hashes),
 		len(unverified),
 	)
 	for i := range groups {

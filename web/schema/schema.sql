@@ -120,7 +120,8 @@ CREATE TABLE IF NOT EXISTS broken_purge_state (
     upstream_config TEXT NOT NULL,
     after_hash TEXT NOT NULL DEFAULT '',
     purge_after_hash TEXT NOT NULL DEFAULT '',
-    last_run_at TEXT NOT NULL
+    last_run_at TEXT NOT NULL,
+    deferred_hashes TEXT
 );
 CREATE TABLE IF NOT EXISTS broken_reference (
     cache_id INTEGER NOT NULL REFERENCES cache(id) ON DELETE CASCADE,

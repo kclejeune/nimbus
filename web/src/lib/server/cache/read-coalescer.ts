@@ -8,11 +8,16 @@ const NO_TTL = () => 0;
 /** Share only the result of overlapping reads, never a request's I/O promise
  * or a value cached beyond the fill. A failed fill is also a completed result:
  * its existing waiters fail together instead of each retrying D1 in turn.
- * The lease exceeds the multi-second D1 stalls seen in production, but an
- * abandoned request cannot prevent another caller from making progress. */
+ * A live leader renews a short lease through the D1 retry window. Workers
+ * cancels its timers on abandonment, so another caller can take over. */
 export class ReadCoalescer<T> {
-	constructor(private readonly kind?: FillKind) {}
-	private readonly fills = new AsyncMemo<Result<T>>(0, 1_000, 15_000);
+	private readonly fills: AsyncMemo<Result<T>>;
+	constructor(
+		private readonly kind?: FillKind,
+		private readonly leaseMs = 15_000
+	) {
+		this.fills = new AsyncMemo<Result<T>>(0, 1000, leaseMs);
+	}
 
 	/** Clearing a key makes its waiters reload rather than share the fill. */
 	clear(key?: string): void {
@@ -22,9 +27,18 @@ export class ReadCoalescer<T> {
 	async get(key: string, load: () => Promise<T>): Promise<T> {
 		let loaded = false;
 		try {
-			const fill = () => {
+			const fill = (renew?: (until: number) => void) => {
 				loaded = true;
-				return settled(Promise.resolve().then(load));
+				const result = settled(Promise.resolve().then(load));
+				if (!renew || this.leaseMs >= 6000) return result;
+				// Only the leader schedules work, and only through six seconds even
+				// if the database never replies. Waiters poll from their own contexts.
+				const until = Date.now() + 6000;
+				const timer = setInterval(() => {
+					renew(until);
+					if (Date.now() + this.leaseMs >= until) clearInterval(timer);
+				}, this.leaseMs / 2);
+				return result.finally(() => clearInterval(timer));
 			};
 			// The loopback may have abandoned its leader without settling the
 			// lease. Recovery reads independently instead of waiting on it again.

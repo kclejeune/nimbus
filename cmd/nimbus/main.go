@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/charmbracelet/fang"
@@ -23,7 +24,45 @@ var (
 	commit  = "none"
 )
 
+func clientAgent(v, rev string) string {
+	info, _ := debug.ReadBuildInfo()
+	return buildAgent(v, rev, info)
+}
+
+func buildAgent(v, rev string, info *debug.BuildInfo) string {
+	dirty := false
+	if info != nil {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				if rev == "" || rev == "none" {
+					rev = setting.Value
+				}
+			case "vcs.modified":
+				dirty = setting.Value == "true"
+			}
+		}
+	}
+	if dirty {
+		if strings.Contains(v, "+") {
+			v += ".dirty"
+		} else {
+			v += "+dirty"
+		}
+	}
+	return formatAgent(v, rev)
+}
+
+func formatAgent(v, rev string) string {
+	agent := "nimbus/" + v
+	if rev != "" && rev != "none" && !strings.Contains(v, "+g") {
+		agent += " (commit " + rev[:min(12, len(rev))] + ")"
+	}
+	return agent
+}
+
 func main() {
+	api.UserAgent = clientAgent(version, commit)
 	root := &cobra.Command{
 		Use:   "nimbus",
 		Short: "Client for nimbus, a self-hostable Nix binary cache",

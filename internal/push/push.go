@@ -499,6 +499,15 @@ func (p *Pusher) uploadChunked(
 		var response *api.Error
 		unsupported := errors.Is(err, api.ErrChunkProofsUnsupported) ||
 			(errors.As(err, &response) && (response.Status == 404 || response.Status == 405 || response.Status == 501))
+
+		// A server advertising proofs must not silently turn a missing route
+		// or malformed response into a second, potentially 100 MiB upload.
+		if unsupported && p.Client.SupportsChunks(p.Cache) {
+			return nil, fmt.Errorf(
+				"server advertised chunk support but rejected the query, retry the push after rollout: %w",
+				err,
+			)
+		}
 		if info.NarSize < rawUploadLimit && unsupported {
 			return p.uploadSimpleRaw(ctx, info, sent)
 		}
@@ -539,9 +548,14 @@ func (p *Pusher) uploadChunked(
 		)
 		if err != nil {
 			var response *api.Error
-			if info.NarSize < rawUploadLimit &&
-				errors.As(err, &response) &&
-				response.Status == 405 {
+			if errors.As(err, &response) && response.Status == 405 &&
+				p.Client.SupportsChunks(p.Cache) {
+				return nil, fmt.Errorf(
+					"server advertised chunk support but rejected completion, retry the push after rollout: %w",
+					err,
+				)
+			}
+			if info.NarSize < rawUploadLimit && response != nil && response.Status == 405 {
 				sent(0)
 				return p.uploadSimpleRaw(ctx, info, sent)
 			}

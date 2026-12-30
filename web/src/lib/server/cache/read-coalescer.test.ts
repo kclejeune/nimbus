@@ -40,19 +40,23 @@ it('separates keys, and invalidation makes later callers reload', async () => {
 	expect(await reads.get('path:a', async () => 'newest')).toBe('newest');
 });
 
-it('allows takeover of an abandoned fill and never publishes its late result', async () => {
-	vi.useFakeTimers();
-	const reads = new ReadCoalescer<string>();
-	const old = deferred<string>();
-	const leader = reads.get('path:a', () => old.promise);
-	const load = vi.fn(async () => 'replacement');
-	const follower = reads.get('path:a', load);
-	await vi.advanceTimersByTimeAsync(15_100);
-	expect(await follower).toBe('replacement');
-	old.resolve('abandoned');
-	await leader;
-	expect(await reads.get('path:a', async () => 'fresh')).toBe('fresh');
-});
+it.each([15_000, 4_000])(
+	'allows takeover of an abandoned fill after %i ms and ignores its late result',
+	async (leaseMs) => {
+		vi.useFakeTimers();
+		const reads = new ReadCoalescer<string>(undefined, leaseMs);
+		const old = deferred<string>();
+		const leader = reads.get('path:a', () => old.promise);
+		vi.clearAllTimers(); // Simulate cancellation of the leader timers.
+		const load = vi.fn(async () => 'replacement');
+		const follower = reads.get('path:a', load);
+		await vi.advanceTimersByTimeAsync(leaseMs + 100);
+		expect(await follower).toBe('replacement');
+		old.resolve('abandoned');
+		await leader;
+		expect(await reads.get('path:a', async () => 'fresh')).toBe('fresh');
+	}
+);
 
 it('shares a failed fill with its waiters, then permits an independent retry', async () => {
 	vi.useFakeTimers();
@@ -192,4 +196,19 @@ it('does not disturb another key when a path is invalidated', async () => {
 	expect(await waitingA).toBe('fresh a');
 	expect(await waitingB).toBe('b');
 	expect(reloadB).not.toHaveBeenCalled();
+});
+
+it.each([2000, 4000])('renews an active %i ms lease during a paced retry', async (leaseMs) => {
+	vi.useFakeTimers();
+	const reads = new ReadCoalescer<string>(undefined, leaseMs);
+	const pending = deferred<string>();
+	const leader = reads.get('key', () => pending.promise);
+	const duplicate = vi.fn(async () => 'duplicate');
+	const follower = reads.get('key', duplicate);
+	await vi.advanceTimersByTimeAsync(5100);
+	pending.resolve('ok');
+	await vi.advanceTimersByTimeAsync(100);
+	expect(await Promise.all([leader, follower])).toEqual(['ok', 'ok']);
+	expect(duplicate).not.toHaveBeenCalled();
+	expect(vi.getTimerCount()).toBe(0);
 });

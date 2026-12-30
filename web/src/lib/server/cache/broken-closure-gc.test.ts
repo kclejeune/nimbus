@@ -235,6 +235,47 @@ describe('automatic broken closure maintenance', () => {
 		expect(result.automatic_purge_deferred).toBe(1);
 		expect(f.ids()).toHaveLength(606);
 	});
+	it('gives a group that only exceeded the remaining budget first use of the next pass', async () => {
+		const f = fixture();
+		f.sqlite.exec('DELETE FROM object_ref; DELETE FROM object; DELETE FROM nar');
+		for (let id = 1000; id < 1600; id++) {
+			const ref = id < 1300 ? 9000 : 9001;
+			f.object(id, [ref]);
+			f.sqlite.prepare('INSERT INTO object_ref VALUES(?,?,NULL)').run(id, hash(ref));
+		}
+		await f.observe();
+		f.age();
+		expect((await f.observe()).automatic_objects_removed).toBe(300);
+		expect(
+			f.sqlite.prepare('SELECT deferred_hashes FROM broken_purge_state').get()!.deferred_hashes
+		).toBe(JSON.stringify([hash(9001)]));
+		expect((await f.observe()).automatic_objects_removed).toBe(300);
+		expect(f.ids()).toHaveLength(0);
+	});
+	it('rechecks the deferred group across rotating samples and uses spare capacity', async () => {
+		const f = fixture();
+		f.sqlite.exec('DELETE FROM object_ref; DELETE FROM object; DELETE FROM nar');
+		for (let group = 0; group < 96; group++) {
+			for (let j = 0; j < (group < 3 ? 300 : 1); j++) {
+				const id = 10000 + group * 300 + j;
+				f.object(id, [9000 + group]);
+				f.sqlite.prepare('INSERT INTO object_ref VALUES(?,?,NULL)').run(id, hash(9000 + group));
+			}
+		}
+		for (let i = 0; i < 3; i++) await f.observe();
+		f.age();
+		f.sqlite.exec(
+			"UPDATE broken_reference SET last_checked_at='2026-01-01'; UPDATE broken_purge_state SET after_hash=''"
+		);
+		const first = await f.observe(),
+			second = await f.observe();
+		expect(first.automatic_objects_removed).toBe(301);
+		expect(second.automatic_objects_removed).toBe(302);
+		expect((await f.observe()).automatic_objects_removed).toBeGreaterThanOrEqual(300);
+		expect(f.ids()).not.toContain(10600);
+		expect(second.automatic_refs_checked).toBeLessThanOrEqual(64);
+		expect(f.ids()).not.toContain(10300);
+	});
 	it('converges across runs when 32 disjoint dependency groups exceed the combined plan cap', async () => {
 		const f = fixture();
 		f.sqlite.exec('DELETE FROM object_ref; DELETE FROM object; DELETE FROM nar');

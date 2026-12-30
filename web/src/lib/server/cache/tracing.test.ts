@@ -76,3 +76,31 @@ it('records response header latency on the root without consuming a streaming bo
 	expect(pulling).toBe(false);
 	await body.cancel();
 });
+
+it('identifies versioned CLI uploads without copying arbitrary user agents', async () => {
+	const span = { setAttribute: vi.fn() };
+	const ctx = { tracing: { getActiveSpan: () => span } };
+	const req = new Request('https://cache.test/_api/v1/upload-path', {
+		method: 'PUT',
+		headers: {
+			'User-Agent': 'nimbus/0.10.3-dev+gabcdef (commit abcdef)',
+			'Content-Length': String(64 * 1024 * 1024)
+		}
+	});
+	await withRequestSpan(ctx, routeTemplate(req), 'gateway', async () => 42, req);
+	expect(span.setAttribute).toHaveBeenCalledWith('nimbus.client_version', '0.10.3-dev+gabcdef');
+	expect(span.setAttribute).toHaveBeenCalledWith('nimbus.upload_mode', 'large_raw');
+});
+
+it('does not infer a zero-length raw upload from an absent content length', async () => {
+	const span = { setAttribute: vi.fn() };
+	const req = new Request('https://cache.test/_api/v1/upload-path', { method: 'PUT' });
+	await withRequestSpan(
+		{ tracing: { getActiveSpan: () => span } },
+		routeTemplate(req),
+		'gateway',
+		async () => 42,
+		req
+	);
+	expect(span.setAttribute).toHaveBeenCalledWith('nimbus.upload_mode', 'unknown');
+});

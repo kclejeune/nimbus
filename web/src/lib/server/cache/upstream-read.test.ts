@@ -245,3 +245,19 @@ it('coalesces concurrent config fills without keeping a snapshot after they fini
 	const wire = (await (await upstreams.serveUpstreamConfig(env)).json()) as { overrides: unknown };
 	expect(wire.overrides).toEqual([[1, [[1, 'off']]]]);
 });
+
+it('takes over an abandoned configuration fill before the metadata deadline', async () => {
+	const { finish, batch } = stalledReplica();
+	const env = { ATTIC_DB: fixture.db } as App.Platform['env'];
+	const first = upstreams.serveUpstreamConfig(env);
+	vi.clearAllTimers(); // Simulate workerd cancelling the abandoned leader's timers.
+	await vi.advanceTimersByTimeAsync(1);
+	expect(batch).toHaveBeenCalledOnce();
+	vi.restoreAllMocks();
+	const received = vi.fn();
+	const follower = upstreams.serveUpstreamConfig(env).then(received);
+	await vi.advanceTimersByTimeAsync(2200);
+	expect(received).toHaveBeenCalledOnce();
+	finish();
+	await Promise.all([first, follower]);
+});

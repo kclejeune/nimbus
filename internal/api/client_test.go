@@ -546,3 +546,47 @@ func TestGetMissingPathsRecordsZstdUploadCapability(t *testing.T) {
 		t.Fatal("expected plain-cache not to advertise zstd upload support")
 	}
 }
+
+func TestUserAgentOnAllRequests(t *testing.T) {
+	old := UserAgent
+	defer func() { UserAgent = old }()
+	UserAgent = "nimbus/1.2.3 (commit abc123)"
+	for _, method := range []string{"GET", "PUT", "POST", "DELETE", "PATCH"} {
+		req, err := New("https://cache.test", "").newRequest(t.Context(), method, "/", nil)
+		if err != nil || req.UserAgent() != UserAgent {
+			t.Fatalf("%s: %v %v", method, req, err)
+		}
+	}
+}
+
+func TestChunkSupportAcrossPreflight(t *testing.T) {
+	for _, n := range []int{1, missingPathsBatch + 1} {
+		c := New("https://cache.test", "")
+		calls := 0
+		c.hc.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			h := make(http.Header)
+			body := `{"missing_paths":["a"]}`
+			if calls == 1 {
+				h.Set("X-Nimbus-Chunk-Upload", "proofs-v1")
+				if n == 1 {
+					body = `{"missing_paths":["a"],"deferred_paths":["a"]}`
+				}
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Header:     h,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    r,
+			}, nil
+		})
+		_, err := c.GetMissingPaths(t.Context(), "test", make([]string, n), false)
+		if err != nil || calls != 2 || !c.SupportsChunks("test") {
+			t.Fatalf("mixed preflight: %v, calls=%d", err, calls)
+		}
+		_, err = c.GetMissingPaths(t.Context(), "test", []string{"a"}, false)
+		if err != nil || c.SupportsChunks("test") {
+			t.Fatal("stale capabilities", err)
+		}
+	}
+}

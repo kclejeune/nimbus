@@ -13,6 +13,7 @@ import {
 	readBestEffortViaStore,
 	readStoreMetadata,
 	readViaStore,
+	STORE_METADATA_HEADER_TIMEOUT_MS,
 	STORE_BEST_EFFORT_TIMEOUT_MS
 } from './store-transport';
 import { d1OverloadDelay } from './d1-pressure';
@@ -162,7 +163,8 @@ export function remainingFreshMs(headers: Headers): number {
 }
 
 const candidateFills = new ReadCoalescer<{ rows: db.LiveCacheRow[]; filledAt: number }>(
-	'candidates'
+	'candidates',
+	STORE_METADATA_HEADER_TIMEOUT_MS - 1000
 );
 
 /** Fresh candidate membership read from D1, coalesced across overlapping

@@ -246,8 +246,12 @@ export default {
 		const url = new URL(request.url);
 		if (isCacheHost(url, request, env.CACHE_BASE_URL)) {
 			const route = routeTemplate(request, url.pathname);
-			return withRequestSpan(ctx, route, 'gateway', () =>
-				handleCacheApi(request, env, ctx as App.Platform['ctx'], route)
+			return withRequestSpan(
+				ctx,
+				route,
+				'gateway',
+				() => handleCacheApi(request, env, ctx as App.Platform['ctx'], route),
+				request
 			);
 		}
 		return sveltekit.fetch(request, env, ctx);

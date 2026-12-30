@@ -3,7 +3,12 @@
 // database.
 
 import { countD1, countRetry, measure } from './latency';
-import { isD1Overload, noteD1Overload } from './d1-pressure';
+import {
+	isD1Overload,
+	noteD1Overload,
+	isResourceWindowError,
+	resourceRetryDelay
+} from './d1-pressure';
 import { d1ReadBudget } from './d1-read-budget';
 import type { D1Database, D1PreparedStatement, D1Result } from '@cloudflare/workers-types';
 import { isActiveUser } from '../auth/types';
@@ -51,9 +56,13 @@ export async function withD1Retry<T>(op: () => Promise<T>, attempts = 4): Promis
 			noteD1Overload(error);
 			const budget = d1ReadBudget();
 			if (attempt >= attempts || !isTransientD1Error(error, !!budget)) throw error;
+			// Only one delayed probe per logical read for a resource-window refusal.
+			if (isResourceWindowError(error) && (!budget || budget.used > 0)) throw error;
 			const overload = isD1Overload(error);
 			const base = Math.min(1_000, (overload ? 250 : 40) * 2 ** (attempt - 1));
-			const delayMs = base + Math.random() * base;
+			const jittered = base + Math.random() * base;
+			const delayMs =
+				budget && overload ? resourceRetryDelay(error, jittered, budget.retryWindowMs) : jittered;
 			if (budget && !budget.reserve(delayMs)) throw error;
 			console.warn(
 				JSON.stringify({

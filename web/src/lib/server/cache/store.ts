@@ -33,6 +33,7 @@ import {
 } from '../attic/narinfo';
 import { absoluteNarinfoUrl } from '../attic/nar-url';
 import { extractPublicKey } from '../attic/signing';
+import { ReadCoalescer } from './read-coalescer';
 import { hedgedReplicaRead } from './read-hedge';
 import { findCacheCached } from './cache-lookup';
 import { AdmissionError, CLIENT_IP_HEADER } from './admission';
@@ -55,6 +56,7 @@ import { RateBudget } from './rate-budget';
 import { TtlMemo } from './ttl-memo';
 import {
 	withR2Retry,
+	withinMs,
 	newFixedLengthStream,
 	mapConcurrent,
 	CACHEABLE_NAR_BYTES,
@@ -316,6 +318,7 @@ export async function invalidateAfterUpload(
 	// The root proxy's negative memo is per-isolate; this clears it where the
 	// upload landed. The TTL bounds the other isolates.
 	clearAbsent(storePathHash);
+	narInfoObjects.clear(`${cache.name}:${storePathHash}`);
 	invalidateCandidates('path', storePathHash);
 	invalidateCandidates('nar', narHash);
 	const store = ctx?.exports?.CachedStore;
@@ -588,6 +591,23 @@ async function serveAnonymousNarInfo(
 	});
 }
 
+// Both signing paths read the same rows. Share only overlapping fills,
+// never signatures, visibility decisions or a caller's I/O promise.
+const narInfoObjects = new ReadCoalescer<db.ObjectWithNarChunks | null>(
+	undefined,
+	STORE_NARINFO_HEADER_TIMEOUT_MS / 2
+);
+function readNarInfoObject(
+	env: Env,
+	ctx: ExecutionContext | undefined,
+	cache: string,
+	hash: string
+) {
+	return narInfoObjects.get(`${cache}:${hash}`, () =>
+		hedgedReplicaRead(env.ATTIC_DB, ctx, (source) => db.findObjectWithChunks(source, cache, hash))
+	);
+}
+
 async function serveProxyNarInfo(
 	env: Env,
 	ctx: ExecutionContext | undefined,
@@ -598,9 +618,7 @@ async function serveProxyNarInfo(
 
 	const [cache, found, keypair] = await Promise.all([
 		findCacheCached(env.ATTIC_DB, cacheName, ctx),
-		hedgedReplicaRead(env.ATTIC_DB, ctx, (source) =>
-			db.findObjectWithChunks(source, cacheName, storePathHash)
-		),
+		readNarInfoObject(env, ctx, cacheName, storePathHash),
 		getProxyKeypair(env, ctx).catch((e) => {
 			console.warn(`proxy keypair unavailable, serving stored sigs: ${e}`);
 			return null;
@@ -931,9 +949,7 @@ async function serveNarInfo(
 	const session = db.readSession(env.ATTIC_DB);
 	const [cache, found] = await Promise.all([
 		findCacheCached(env.ATTIC_DB, cacheName, ctx),
-		hedgedReplicaRead(env.ATTIC_DB, ctx, (source) =>
-			db.findObjectWithChunks(source, cacheName, storePathHash)
-		)
+		readNarInfoObject(env, ctx, cacheName, storePathHash)
 	]);
 	if (!cache) return errorResponse(404, `Cache not found: ${cacheName}`, 'NoSuchCache');
 	const isPublic = cache.is_public === 1;
@@ -995,6 +1011,46 @@ async function serveNarInfo(
 	prefetchReferences(env, ctx, request, cacheName, storePathHash, found.object.refs);
 
 	return narinfoResponse(narinfo, cacheName, storePathHash, isPublic);
+}
+
+// Stay below the outer 15 s source watchdog. Only retry before the
+// first bytes of this immutable chunk have been handed to the pump.
+async function cachedChunk(fetch: (signal: AbortSignal) => Promise<Response>, key: string) {
+	const abort = new AbortController();
+	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+	const start = async () => {
+		const response = await fetch(abort.signal);
+		if (abort.signal.aborted || !response.ok || !response.body) {
+			void response.body?.cancel().catch(() => {});
+			return response.status;
+		}
+		reader = response.body.getReader();
+		const first = await reader.read();
+		if (first.done) throw new Error('Empty cached chunk');
+		// Let the pump write the prefix and pipe the native remainder directly.
+		reader.releaseLock();
+		return { first: first.value, body: response.body };
+	};
+	const result = await withinMs(
+		start().catch(() => null),
+		5000
+	);
+	if (typeof result === 'number' && !isStoreTransportFailure(result))
+		throw new Error(`Chunk cache returned ${result}`);
+	if (result && typeof result !== 'number') return result;
+	abort.abort();
+	void reader?.cancel().catch(() => {});
+	countLoopbackFallback();
+	console.warn(
+		JSON.stringify({
+			event: 'nimbus.store_transport',
+			phase: 'chunk',
+			key,
+			reason: result === undefined ? 'timeout' : result === null ? 'transport_error' : result,
+			recovery: 'r2'
+		})
+	);
+	return null;
 }
 
 /** `cacheId` scopes the lookup to NARs that cache actually references; the
@@ -1091,16 +1147,15 @@ async function serveNar(
 		): Promise<{
 			body: ReadableStream<Uint8Array>;
 			source: 'cache' | 'r2';
+			first?: Uint8Array;
 		} | null> => {
 			if (chunkStore) {
-				const response = await chunkStore.fetch(
-					internalRequest(env, `/_chunk/${encodeURIComponent(key)}`)
+				const req = internalRequest(env, `/_chunk/${encodeURIComponent(key)}`);
+				const body = await cachedChunk(
+					(signal) => chunkStore.fetch(new Request(req, { signal })),
+					key
 				);
-				if (response.ok && response.body) return { body: response.body, source: 'cache' };
-				await response.body?.cancel().catch(() => {});
-				if (!isStoreTransportFailure(response.status))
-					throw new Error(`Chunk cache returned ${response.status}`);
-				countLoopbackFallback();
+				if (body) return { ...body, source: 'cache' };
 			}
 			const object = await withR2Retry(() => env.CACHE_BUCKET.get(key));
 			return object
@@ -1130,12 +1185,20 @@ async function serveNar(
 				fill();
 				if (!object) throw new Error(`File not found in storage: ${keys[i]}`);
 				await stream.pipe(
-					() =>
-						(object.body as unknown as ReadableStream<Uint8Array>).pipeTo(writable, {
-							preventClose: true,
-							// The pump's catch owns aborting the response stream.
-							preventAbort: true
-						}),
+					async () => {
+						if (object.first) {
+							const writer = writable.getWriter();
+							try {
+								await writer.write(object.first);
+							} catch (error) {
+								void object.body.cancel(error).catch(() => {});
+								throw error;
+							} finally {
+								writer.releaseLock();
+							}
+						}
+						await object.body.pipeTo(writable, { preventClose: true, preventAbort: true });
+					},
 					chunks[i].file_size,
 					object.source
 				);

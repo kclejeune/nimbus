@@ -95,3 +95,46 @@ it('preserves the single-attempt policy for hold releases', async () => {
 	expect(run).toHaveBeenCalledOnce();
 	expect(vi.getTimerCount()).toBe(0);
 });
+
+it('paces simultaneous resource-window retries across distinct reads in one isolate', async () => {
+	const start = Date.now();
+	const times: number[] = [];
+	const jobs = Array.from({ length: 10 }, () => {
+		let first = true;
+		return withD1ReadBudget(() =>
+			withD1Retry(async () => {
+				if (first) {
+					first = false;
+					throw new Error(
+						'D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+					);
+				}
+				times.push(Date.now() - start);
+			})
+		);
+	});
+	await vi.advanceTimersByTimeAsync(3200);
+	await Promise.all(jobs);
+	expect(times).toEqual(Array.from({ length: 10 }, (_, i) => 3000 + i * 20));
+});
+
+it('bounds persistent resource pressure to one retry and skips slots outside the budget', async () => {
+	vi.setSystemTime(new Date('2030-01-01'));
+	const error = new Error(
+		'D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+	);
+	const run = vi.fn().mockRejectedValue(error);
+	const results = Promise.allSettled(
+		Array.from({ length: 101 }, () => withD1ReadBudget(() => withD1Retry(run)))
+	);
+	await vi.advanceTimersByTimeAsync(5000);
+	expect((await results).every((r) => r.status === 'rejected')).toBe(true);
+	expect(run).toHaveBeenCalledTimes(201);
+});
+
+it('fails fast outside the read budget on a resource-window rejection', async () => {
+	const error = new Error('Too many resources consumed within a 10 second window');
+	const run = vi.fn().mockRejectedValue(error);
+	await expect(withD1Retry(run)).rejects.toBe(error);
+	expect(run).toHaveBeenCalledOnce();
+});

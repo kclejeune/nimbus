@@ -1013,6 +1013,7 @@ async function handleGetMissingPaths(
 			status: 200,
 			headers: {
 				'Content-Type': 'application/json',
+				'X-Nimbus-Chunk-Upload': 'proofs-v1',
 				...(acceptsClientZstd(cache.compression)
 					? { [UPLOAD_COMPRESSION_ADVERTISE_HEADER]: 'zstd' }
 					: {})
