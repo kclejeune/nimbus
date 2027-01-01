@@ -2,10 +2,11 @@
 // worker's d1.rs so both implementations stay drop-in compatible on the same
 // database.
 
-import { countD1, countRetry, measure } from './latency';
+import { inUpload, countD1, countRetry, measure } from './latency';
 import {
 	isD1Overload,
 	noteD1Overload,
+	noteWriteLatency,
 	isResourceWindowError,
 	resourceRetryDelay
 } from './d1-pressure';
@@ -105,8 +106,18 @@ const instrumented = <T>(
 	measure('d1', () =>
 		withD1Retry(async () => {
 			countD1(statements);
+			const started = inUpload() ? Date.now() : undefined;
 			const result = await run();
-			countD1(0, results(result));
+			const rows = results(result);
+			countD1(0, rows);
+			if (started !== undefined && rows.some((r) => r.meta?.rows_written > 0))
+				noteWriteLatency(
+					Date.now() - started,
+					rows.reduce(
+						(sum, r) => sum + (r.meta?.timings?.sql_duration_ms ?? r.meta?.duration ?? 0),
+						0
+					)
+				);
 			return result;
 		}, attempts)
 	);

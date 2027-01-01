@@ -741,7 +741,7 @@ async function handleProxyNarInfo(
 	// is confirmed only if it was served stale and the upstreams miss too.
 	if (!winner && cached.listed) {
 		candidates = await measure('candidates', () =>
-			confirmCandidates(env, ctx, request, 'path', storePathHash, candidates)
+			confirmCandidates(env, ctx, request, 'path', storePathHash, candidates, cached.deniedHolder)
 		);
 		winner = pickReadableWinner(token, candidates);
 	}
@@ -791,7 +791,7 @@ async function handleProxyNarInfo(
 			);
 			// The absent memo is token-independent, so only an empty candidate
 			// set (nothing local for anyone) plus an upstream miss may record it.
-			if (candidates.length === 0) recordAbsent(storePathHash);
+			if (candidates.length === 0 && !cached.deniedHolder) recordAbsent(storePathHash);
 			recordRead(env, 'narinfo', UNIFIED_LABEL, { status: 404, edge: storeEdge(response) });
 			await disposeLoopback(response);
 			return errorResponse(404, 'Not found', 'NoSuchObject');
@@ -842,7 +842,7 @@ async function handleProxyNarInfo(
 		const next = pickReadableWinner(
 			token,
 			await measure('candidates', () =>
-				confirmCandidates(env, ctx, request, 'path', storePathHash, candidates)
+				confirmCandidates(env, ctx, request, 'path', storePathHash, candidates, cached.deniedHolder)
 			)
 		);
 		if (next && next.id !== winner.id) {

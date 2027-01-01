@@ -15,6 +15,7 @@ import { settled, valueOf, type Result } from './result';
 type Outcome = Result<Map<string, LiveCacheRow[]>>;
 type Batch = {
 	start: number;
+	windowMs: number;
 	hashes: string[];
 	sent?: number;
 	budget: ReadRetryBudget;
@@ -26,7 +27,9 @@ type Batch = {
 	result?: Outcome;
 };
 const pending = new WeakMap<D1Database, Batch>();
-const WINDOW_MS = 3;
+// One short collection tick for isolated requests. A second arrival
+// within 12 ms opens a burst window, widened only after actual sharing.
+const traffic = new WeakMap<D1Database, { last: number; shared: number }>();
 const MAX_HASHES = 32;
 const RESCUE_MS = 2200;
 const MAX_WAIT_MS = 6000;
@@ -56,6 +59,7 @@ function publish(batch: Batch, result: Outcome, source: 'original' | 'rescue' | 
 			JSON.stringify({
 				event: 'nimbus.candidate_batch',
 				size: batch.hashes.length,
+				windowMs: batch.windowMs,
 				queueMs: sent - batch.start,
 				ms,
 				sampled: batch.sampled,
@@ -72,18 +76,29 @@ function publish(batch: Batch, result: Outcome, source: 'original' | 'rescue' | 
  * leader's I/O. Expose no completed batch to later requests. */
 export async function batchCandidates(db: D1Database, hash: string, ctx: ExecutionContext) {
 	const start = Date.now();
+	const recent = traffic.get(db) ?? { last: -Infinity, shared: -Infinity };
+	const windowMs = start - recent.shared < 25 ? 5 : start - recent.last < 12 ? 3 : 1;
+	recent.last = start;
+	traffic.set(db, recent);
 	let batch = pending.get(db);
 	if (
 		!batch ||
-		start - batch.start >= WINDOW_MS ||
+		start - batch.start >= batch.windowMs ||
 		batch.hashes.length >= MAX_HASHES ||
 		batch.hashes.includes(hash)
 	) {
-		batch = { start, hashes: [], budget: new ReadRetryBudget(), sampled: Math.random() < 0.05 };
+		batch = {
+			start,
+			windowMs,
+			hashes: [],
+			budget: new ReadRetryBudget(),
+			sampled: Math.random() < 0.05
+		};
 		pending.set(db, batch);
 	}
 	batch.hashes.push(hash);
-	await sleep(Math.max(0, batch.start + WINDOW_MS - start));
+	if (batch.hashes.length > 1) recent.shared = start;
+	await sleep(Math.max(0, batch.start + batch.windowMs - start));
 	const group = batch;
 	const leader = group.sent === undefined;
 	if (leader) {

@@ -47,6 +47,7 @@ import {
 } from './platform';
 import { invalidateAfterUpload } from './store';
 import { bodyDeadline, bodyWatchdog, isRecord } from '../request-body';
+import { uploadConcurrency } from './d1-pressure';
 import { AdmissionError, requireStorageBudget } from './admission';
 import { CACHE_NAME_RE } from '$lib/utils';
 
@@ -85,7 +86,7 @@ const STREAM_CONCURRENT_CHUNKS = 2;
 // 128 MiB isolate — while a body of declared length is charged its own
 // footprint. The active cap bounds per-isolate D1 write concurrency.
 export const UPLOAD_SLOT_BYTES = 32 * 1024 * 1024;
-export const uploadMemory = new MemoryBudget(2 * UPLOAD_SLOT_BYTES, 8);
+export const uploadMemory = new MemoryBudget(2 * UPLOAD_SLOT_BYTES, 8, uploadConcurrency);
 const ADMISSION_WAIT_MS = 5_000;
 const STREAMED_ADMISSION_WAIT_MS = 30_000;
 const UPLOAD_STREAM_SLACK_BYTES = 1024 * 1024;

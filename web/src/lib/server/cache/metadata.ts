@@ -1,11 +1,18 @@
 import type { D1Database } from '@cloudflare/workers-types';
+import { withD1ReadBudget } from './d1-read-budget';
 import { batchCandidates } from './candidate-batch';
 import * as db from './db';
 import { AdmissionError, CLIENT_IP_HEADER, requireBackendReadBudget } from './admission';
 import type { ExecutionContext } from './platform';
 import { stripSha256 } from '../attic/nix-base32';
 import { hedgedReplicaRead } from './read-hedge';
-import { findCacheCached } from './cache-lookup';
+import {
+	findCacheCached,
+	currentVisibility,
+	visibilityDenial,
+	CACHE_ROW_TTL_MS,
+	type Visibility
+} from './cache-lookup';
 import { AsyncMemo } from './async-memo';
 import { ReadCoalescer } from './read-coalescer';
 import { measure, candidateMetadata } from './latency';
@@ -214,6 +221,9 @@ const candidateRows = (response: Response) =>
 	internalJson<db.LiveCacheRow[]>(response, 'Candidate resolution temporarily unavailable');
 
 export interface Candidates {
+	/** A shared anonymous decision must survive membership confirmation,
+	 * including when a deleted holder was filtered from rows. */
+	deniedHolder?: Pick<db.LiveCacheRow, 'id' | 'name'>;
 	/** Listed caches that still exist, with current visibility. */
 	rows: db.LiveCacheRow[];
 	/** Whether the edge entry listed any cache at all — a non-empty entry is
@@ -276,9 +286,21 @@ export async function resolveCandidates(
 	headers: Headers
 ): Promise<Candidates> {
 	const stale = rows.length === 0 && pastEmptyMaxAge(headers);
-	candidateMetadata(headers.get('CF-Cache-Status') ?? 'NONE', rows.length > 0);
+	const edge = headers.get('CF-Cache-Status') ?? 'NONE';
+	candidateMetadata(edge, rows.length > 0);
+	// A single edge hit can avoid a cold gateway read. Do not fan out
+	// loopbacks for a path held by many caches.
+	const share =
+		kind === 'path' &&
+		rows.length === 1 &&
+		!request.headers.has('Authorization') &&
+		['HIT', 'UPDATING', 'STALE'].includes(edge);
+	const visible = await measure('candidateVisibility', () =>
+		withCurrentVisibility(env, rows, ctx, share)
+	);
 	return {
-		rows: await measure('candidateVisibility', () => withCurrentVisibility(env, rows, ctx)),
+		rows: visible,
+		deniedHolder: share && visible[0]?.is_public !== 1 ? rows[0] : undefined,
 		listed: rows.length > 0,
 		confirmEmpty: async () =>
 			stale ? refreshEmptyCandidates(env, ctx, request, kind, canonical) : null
@@ -348,7 +370,8 @@ export async function confirmCandidates(
 	request: Request,
 	kind: 'nar' | 'path',
 	hash: string,
-	cached: db.LiveCacheRow[]
+	cached: db.LiveCacheRow[],
+	deniedHolder?: Pick<db.LiveCacheRow, 'id' | 'name'>
 ): Promise<db.LiveCacheRow[]> {
 	const canonical = stripSha256(hash);
 	const key = `${kind}:${canonical}`;
@@ -357,7 +380,12 @@ export async function confirmCandidates(
 			rereadCandidates(env, ctx, request, 'primary', kind, canonical, cached)
 		)
 	);
-	return measure('candidateVisibility', () => withCurrentVisibility(env, rows, ctx));
+	// The same ID under a new name needs a fresh visibility check. Preserve
+	// denials only for the exact holder checked earlier in this request.
+	const eligible = deniedHolder
+		? rows.filter((row) => row.id !== deniedHolder.id || row.name !== deniedHolder.name)
+		: rows;
+	return measure('candidateVisibility', () => withCurrentVisibility(env, eligible, ctx));
 }
 
 // Stale empty entries re-read on a replica: the same read, budget and
@@ -392,6 +420,75 @@ async function refreshEmptyCandidates(
 	return measure('candidateVisibility', () => withCurrentVisibility(env, rows, ctx));
 }
 
+/** Internal cache key contains only the numeric cache id. Re-read the
+ * live projection from the primary and stamp BEFORE issuing SQL so even
+ * slow fills and delayed purges cannot extend the visibility window. */
+export async function serveVisibility(env: App.Platform['env'], id: number) {
+	const filledAt = Date.now();
+	const row = await withD1ReadBudget(() =>
+		db.dbFirst<Pick<Visibility, 'id' | 'name' | 'is_public'>>(
+			db
+				.primarySession(env.ATTIC_DB)
+				.prepare('SELECT id,name,is_public FROM cache WHERE id=?1 AND deleted_at IS NULL')
+				.bind(id)
+		)
+	);
+	return cachedJson(
+		row ? { ...row, filledAt } : null,
+		'visibility',
+		row ? 'public, max-age=20, must-revalidate, stale-if-error=0' : 'no-store'
+	);
+}
+
+async function sharedVisibility(
+	env: App.Platform['env'],
+	ctx: ExecutionContext,
+	row: db.LiveCacheRow
+) {
+	return currentVisibility(env.ATTIC_DB, row.name, row.id, ctx, async () => {
+		const request = internalRequest(env, '/_visibility/' + row.id);
+		try {
+			const { response, value } = await readStoreMetadata(
+				ctx,
+				request,
+				// The projection is optional. Never repeat a stalled primary query.
+				async () => {
+					throw new AdmissionError('Visibility unavailable', 2);
+				},
+				(r) => internalJson<Visibility | null>(r, 'Visibility unavailable'),
+				undefined,
+				{ deadlineAt: performance.now() + 250 }
+			);
+			if (value === null) return null;
+			const age = Date.now() - value.filledAt;
+			const valid =
+				value &&
+				value.id === row.id &&
+				value.name === row.name &&
+				(value.is_public === 0 || value.is_public === 1) &&
+				Number.isSafeInteger(value.filledAt) &&
+				age >= 0 &&
+				age < CACHE_ROW_TTL_MS;
+			const sampled = Math.random() < 0.05;
+			if (!valid || sampled)
+				console.log(
+					JSON.stringify({
+						event: 'nimbus.visibility',
+						sampled,
+						edge: response.headers.get('CF-Cache-Status') ?? 'NONE',
+						accepted: !!valid,
+						ageMs: age
+					})
+				);
+			return valid ? value : 'unavailable';
+		} catch {
+			// Never authorize on an unavailable or malformed projection.
+			console.log(JSON.stringify({ event: 'nimbus.visibility', edge: 'ERROR', accepted: false }));
+			return 'unavailable';
+		}
+	});
+}
+
 /**
  * Candidate rows are authorization input (is_public decides anonymous
  * reads), and their edge entry outlives a visibility change whenever the
@@ -403,11 +500,21 @@ async function refreshEmptyCandidates(
 async function withCurrentVisibility(
 	env: App.Platform['env'],
 	rows: db.LiveCacheRow[],
-	ctx?: ExecutionContext
+	ctx?: ExecutionContext,
+	share = false
 ): Promise<db.LiveCacheRow[]> {
 	const current = await Promise.all(
 		rows.map(async (row) => {
-			const cache = await findCacheCached(env.ATTIC_DB, row.name, ctx);
+			const denied = visibilityDenial(row.name, row.id);
+			const loaded =
+				denied !== undefined
+					? denied
+					: share && ctx?.exports?.CachedStore && !isStoreRecoveryBypassed()
+						? await sharedVisibility(env, ctx, row)
+						: await findCacheCached(env.ATTIC_DB, row.name, ctx);
+			// A denial may have arrived while the replica lookup was pending.
+			const latest = visibilityDenial(row.name, row.id);
+			const cache = latest === undefined ? loaded : latest;
 			return cache && cache.id === row.id ? { ...row, is_public: cache.is_public } : null;
 		})
 	);

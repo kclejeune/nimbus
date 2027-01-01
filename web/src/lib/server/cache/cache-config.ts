@@ -376,6 +376,7 @@ export async function renameCache(
 		.bind(oldName, newName)
 		.run();
 	await purgeTagsBestEffort(ctx, [
+		CANDIDATES_TAG,
 		UPSTREAM_CONFIG_TAG,
 		ROOT_UPSTREAM_TAG,
 		upstreamPassthroughTag(oldName)

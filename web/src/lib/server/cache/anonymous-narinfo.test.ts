@@ -5,6 +5,7 @@ import { testDatabase } from './test-db';
 import { invalidateCacheRow } from './cache-lookup';
 import {
 	clearCandidateMemos,
+	resolveCandidates,
 	serveCandidates,
 	readFreshCandidates,
 	chargeBackendRead,
@@ -859,7 +860,7 @@ it('keeps a replacement fill separate when a queued key is invalidated', async (
 			b = freshHash();
 		const read = (key: string) => readFreshCandidates(env, 'path', key, ctx);
 		const original = [read(a), read(b)];
-		await vi.advanceTimersByTimeAsync(1);
+		await vi.advanceTimersByTimeAsync(0);
 		invalidateCandidates('path', a);
 		const single = vi.spyOn(db, 'cachesWithStorePathHash');
 		const replacement = read(a);
@@ -1017,5 +1018,262 @@ it.each(['original', 'rescue', 'timeout'])(
 		} finally {
 			vi.useRealTimers();
 		}
+	}
+);
+
+it('shares only live visibility across cold gateways without extending its deadline', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx, entries, fetch } = edge();
+		const key = freshHash();
+		const req = new Request(env.CACHE_BASE_URL + '/' + key + '.narinfo');
+		const read = async () =>
+			(
+				await resolveCandidates(
+					env,
+					ctx,
+					req,
+					'path',
+					key,
+					[{ id: 1, name: 'test', priority: 40, is_public: 1 }],
+					new Headers({ 'CF-Cache-Status': 'HIT' })
+				)
+			).rows;
+		expect(await read()).toMatchObject([{ is_public: 1 }]);
+		const cached = entries.get('/_visibility/1')!;
+		expect(JSON.parse(cached.text)).toEqual({
+			id: 1,
+			name: 'test',
+			is_public: 1,
+			filledAt: Date.now()
+		});
+		expect(cached.headers.get('Cache-Tag')).toContain('candidates');
+		expect(cached.headers.get('Cache-Control')).toContain('must-revalidate');
+		vi.advanceTimersByTime(19000);
+		invalidateCacheRow();
+		const sql = vi.spyOn(fixture.db, 'prepare');
+		expect(await read()).toMatchObject([{ is_public: 1 }]);
+		expect(fetch).toHaveBeenCalledTimes(2);
+		expect(sql).not.toHaveBeenCalled();
+		fixture.sqlite.exec('UPDATE cache SET is_public=0 WHERE id=1');
+		vi.advanceTimersByTime(10999);
+		expect(await read()).toMatchObject([{ is_public: 1 }]);
+		expect(sql).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(await read()).toMatchObject([{ is_public: 0 }]);
+		expect(sql).toHaveBeenCalled();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('bypasses an unpurged visibility entry on a local config change and never exposes the route', async () => {
+	const { ctx, get } = edge();
+	const hash = freshHash();
+	hold(hash);
+	await get(hash);
+	invalidateCacheRow();
+	expect((await get(hash)).status).toBe(200);
+	fixture.sqlite.exec('UPDATE cache SET is_public=0 WHERE id=1');
+	invalidateCacheRow('test');
+	expect((await get(hash)).status).toBe(404);
+	const direct = await handleCacheApi(new Request(env.CACHE_BASE_URL + '/_visibility/1'), env, ctx);
+	expect(direct.status).toBe(404);
+});
+
+it('adapts the collection window to arrivals and resets after idle', async () => {
+	vi.useFakeTimers();
+	try {
+		const { batchCandidates } = await batchFixture();
+		const { ctx } = edge();
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		vi.spyOn(Math, 'random').mockReturnValue(0.01);
+		const read = () => batchCandidates(env.ATTIC_DB, freshHash(), ctx);
+		const idle = read();
+		await vi.advanceTimersByTimeAsync(1);
+		await idle;
+		const burst = Promise.all([read(), read()]);
+		await vi.advanceTimersByTimeAsync(6);
+		await burst;
+		const hot = read();
+		await vi.advanceTimersByTimeAsync(30);
+		await hot;
+		const cooled = read();
+		await vi.advanceTimersByTimeAsync(1);
+		await cooled;
+		expect(
+			log.mock.calls
+				.map(([msg]) => JSON.parse(msg))
+				.filter((e) => e.event === 'nimbus.candidate_batch')
+				.map((e) => [e.windowMs, e.size])
+		).toEqual([
+			[1, 1],
+			[3, 2],
+			[5, 1],
+			[1, 1]
+		]);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it.each(['future', 'wrong-id', 'missing-stamp', 'deleted'])(
+	'rejects an unsafe shared visibility result (%s)',
+	async (mode) => {
+		const { ctx, fetch } = edge();
+		fixture.sqlite.exec('UPDATE cache SET is_public=0 WHERE id=1');
+		const value =
+			mode === 'deleted'
+				? null
+				: {
+						name: 'test',
+						id: mode === 'wrong-id' ? 2 : 1,
+						is_public: 1,
+						filledAt:
+							mode === 'missing-stamp' ? undefined : Date.now() + (mode === 'future' ? 60000 : 0)
+					};
+		fetch.mockImplementation(async () => Response.json(value));
+		const sql = vi.spyOn(fixture.db, 'prepare');
+		const result = await resolveCandidates(
+			env,
+			ctx,
+			new Request('https://cache.test/path.narinfo'),
+			'path',
+			freshHash(),
+			[{ id: 1, name: 'test', priority: 40, is_public: 1 }],
+			new Headers({ 'CF-Cache-Status': 'HIT' })
+		);
+		expect(result.rows.map((r) => r.is_public)).toEqual(mode === 'deleted' ? [] : [0]);
+		expect(sql).toHaveBeenCalledTimes(mode === 'deleted' ? 0 : 1);
+	}
+);
+
+it.each(['private', 'deleted'])(
+	'keeps a %s holder denied through anonymous confirmation',
+	async (mode) => {
+		const hash = freshHash();
+		hold(hash);
+		const { get, entries } = edge();
+		expect((await get(hash)).status).toBe(200);
+		invalidateCacheRow();
+		const old = await db.findCache(env.ATTIC_DB, 'test');
+		const stale = vi.spyOn(db, 'findCache').mockResolvedValue(old);
+		if (mode === 'private') fixture.sqlite.exec('UPDATE cache SET is_public=0 WHERE id=1');
+		else {
+			fixture.sqlite.exec("UPDATE cache SET deleted_at=datetime('now') WHERE id=1");
+			vi.spyOn(db, 'cachesWithStorePathHash').mockResolvedValue([
+				{ id: 1, name: 'test', is_public: 1, priority: 40 }
+			]);
+		}
+		expect(entries.has(route(hash))).toBe(true);
+		const response = await get(hash);
+		expect(response.status).toBe(404);
+		expect(await response.text()).not.toContain('StorePath:');
+		expect(stale).not.toHaveBeenCalled();
+	}
+);
+
+it.each(['headers', 'body'])(
+	'bounds stalled visibility %s for concurrent callers without retrying the primary',
+	async (stage) => {
+		vi.useFakeTimers();
+		try {
+			const { ctx, fetch } = edge();
+			const primary = vi.spyOn(db, 'primarySession');
+			fetch.mockImplementation(async () =>
+				stage === 'headers' ? new Promise<Response>(() => {}) : new Response(new ReadableStream())
+			);
+			const results = Promise.all(
+				Array.from({ length: 5 }, () =>
+					resolveCandidates(
+						env,
+						ctx,
+						new Request(env.CACHE_BASE_URL + '/x.narinfo'),
+						'path',
+						freshHash(),
+						[{ id: 1, name: 'test', priority: 40, is_public: 1 }],
+						new Headers({ 'CF-Cache-Status': 'HIT' })
+					)
+				)
+			);
+			await vi.advanceTimersByTimeAsync(400);
+			expect((await results).map((x) => x.rows[0].id)).toEqual([1, 1, 1, 1, 1]);
+			expect(fetch).toHaveBeenCalledTimes(1);
+			expect(primary).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	}
+);
+
+it('remembers deleted holders briefly and clears tombstones on invalidation', async () => {
+	vi.useFakeTimers();
+	try {
+		const { ctx, fetch } = edge();
+		fetch.mockImplementation(async () => Response.json(null));
+		const read = () =>
+			resolveCandidates(
+				env,
+				ctx,
+				new Request(env.CACHE_BASE_URL + '/x.narinfo'),
+				'path',
+				freshHash(),
+				[{ id: 1, name: 'test', priority: 40, is_public: 1 }],
+				new Headers({ 'CF-Cache-Status': 'HIT' })
+			);
+		expect((await read()).rows).toEqual([]);
+		vi.advanceTimersByTime(4999);
+		expect((await read()).rows).toEqual([]);
+		expect(fetch).toHaveBeenCalledOnce();
+		vi.advanceTimersByTime(1);
+		await read();
+		expect(fetch).toHaveBeenCalledTimes(2);
+		invalidateCacheRow('test');
+		expect((await read()).rows).toHaveLength(1);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('keeps denials across unrelated edits, misses and multi-holder reads', async () => {
+	const { ctx } = edge();
+	const row = { id: 1, name: 'test', is_public: 1, priority: 40 };
+	const read = (edge: string, rows = [row]) =>
+		resolveCandidates(
+			env,
+			ctx,
+			new Request(env.CACHE_BASE_URL + '/x.narinfo'),
+			'path',
+			freshHash(),
+			rows,
+			new Headers({ 'CF-Cache-Status': edge })
+		);
+	const old = await db.findCache(env.ATTIC_DB, 'test');
+	fixture.sqlite.exec('UPDATE cache SET is_public=0 WHERE id=1');
+	expect((await read('HIT')).rows[0].is_public).toBe(0);
+	invalidateCacheRow('other');
+	const replica = vi
+		.spyOn(db, 'findCache')
+		.mockImplementation(async (_, name) => (name === 'test' ? old : null));
+	expect((await read('HIT')).rows[0].is_public).toBe(0);
+	expect((await read('MISS')).rows[0].is_public).toBe(0);
+	expect((await read('HIT', [row, { ...row, id: 2, name: 'other' }])).rows[0].is_public).toBe(0);
+	expect(replica.mock.calls.map(([, name]) => name)).toEqual(['other']);
+});
+
+it.each([0, 1])(
+	'rechecks a renamed holder without recording an anonymous absence (public=%i)',
+	async (isPublic) => {
+		const hash = freshHash();
+		hold(hash);
+		const { get } = edge();
+		expect((await get(hash)).status).toBe(200);
+		fixture.sqlite.prepare("UPDATE cache SET name='renamed',is_public=? WHERE id=1").run(isPublic);
+		invalidateCacheRow();
+		expect((await get(hash)).status).toBe(isPublic ? 200 : 404);
+		const token = await mintAtticToken(env.JWT_HS256_SECRET_BASE64!, 'reader', {
+			renamed: { r: 1 }
+		});
+		expect((await get(hash, { Authorization: 'Bearer ' + token })).status).toBe(200);
 	}
 );

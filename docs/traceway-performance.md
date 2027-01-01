@@ -167,7 +167,10 @@ For fresh path lookups, compare `nimbus.candidate_batch.size` (distinct
 hashes per query) and `queueMs` (time before dispatch) against `ms` (time
 until the winning result). Use only `sampled=true` for the random 5% sample.
 Slow and failed batches are also logged outside that sample. Each isolate
-collects up to 32 hashes over 3 ms. A size of one means no savings. Count
+collects up to 32 hashes. Group by `windowMs` to compare the 1 ms idle
+window, 3 ms after another arrival within 12 ms, and 5 ms when a batch
+has actually shared a query within 25 ms. Arrival never extends an open
+window. A size of one means no savings. Count
 `nimbus.candidate_batch_fallback` separately for stalled groups and check
 hedges and retries before estimating actual D1 statement volume. After 2.2 s,
 a stalled group can spend one retry on a shared replica rescue if D1 pressure
@@ -189,6 +192,29 @@ admission check, the refresh charges the triggering client. An
 refresh leaves the original
 30-second expiry intact. A discarded refresh lost a race with expiry,
 invalidation or replacement and cannot restore the old visibility.
+
+On anonymous single-holder path hits, a cold gateway can reuse the
+`/_visibility/:id` projection through CachedStore. The primary supplies
+only id, name and public status. Its timestamp precedes the query. The
+edge caches it for 20 seconds and the gateway rejects ages outside
+[0, 30 seconds), even if a purge was missed. Local edits bypass sharing for the edited cache
+for 30 seconds. A 250 ms deadline covers both headers and body. If the
+projection stalls, the gateway falls back to its replica-backed lookup.
+It remembers deleted holders for five seconds and preserves denials when
+confirming membership. Track `nimbus.visibility` by edge status and acceptance
+using `sampled=true` for the random sample. Check errors separately.
+
+Compare `nimbus.upload_pressure` against upload admission waits, 503s,
+and slow gateway reads. Two upload writes separated by a gap of 0 to under 2 seconds with at
+least 500 ms outside SQL reduce new admissions from eight to four
+per isolate for one second after the latest slow write. D1 overload
+also applies this cap. Admitted uploads retain their reservations.
+Background GC inserts a 250 ms pause between work units after two
+similarly slow round trips within three seconds. A pause that would exceed
+the slice yields with a `pressure` budget. GC phase totals
+include `wallMs` for completed calls and `pressureWaitMs` within
+`waitMs`. These are cumulative within a slice. Wall time outside SQL
+includes transport and scheduling, so it cannot identify queueing alone.
 
 A controlled timer fixture compared six concurrent 2.5-second replica reads
 with 31 ms primary reads. The old policy's median and last completion were

@@ -10,6 +10,7 @@ import { upstreamRefusal } from './upstream-refusal';
 // Worker-returned 206 would never be stored, so no range logic lives here.
 
 import {
+	serveVisibility,
 	serveManifest,
 	loadManifest,
 	readManifest,
@@ -365,6 +366,8 @@ async function serveStoreInner(
 	const segments = new URL(request.url).pathname.split('/').filter(Boolean);
 	if (segments.length === 2 && segments[0] === '_upstream_config' && segments[1] === 'v1')
 		return serveUpstreamConfig(env, ctx);
+	if (segments.length === 2 && segments[0] === '_visibility' && /^\d+$/.test(segments[1]))
+		return serveVisibility(env, Number(segments[1]));
 	// Internal-only: the gateway exposes no route to individual shared chunks.
 	if (segments.length === 2 && segments[0] === '_chunk') {
 		const key = decodeURIComponent(segments[1]);

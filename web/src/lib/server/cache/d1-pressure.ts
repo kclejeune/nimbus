@@ -42,3 +42,25 @@ export function resourceRetryDelay(error: unknown, delay: number, remaining: num
 	if (at - now < remaining) nextResourceRetry = at + 20;
 	return at - now;
 }
+
+// Repeated high wall time on small write operations signals possible
+// contention. Leave in-flight writes alone and damp only new admissions.
+let lastSlowWrite = -Infinity;
+let reducedUntil = 0;
+export function noteWriteLatency(wallMs: number, sqlMs: number) {
+	if (wallMs - sqlMs < 500) return;
+	const now = Date.now();
+	// Concurrent completions can all reflect the same stall. Require a
+	// second operation that started after the first slow one completed.
+	const gap = now - wallMs - lastSlowWrite;
+	if (gap < 0) return;
+	if (gap < 2000) {
+		if (now >= reducedUntil)
+			console.log(JSON.stringify({ event: 'nimbus.upload_pressure', wallMs, sqlMs }));
+		reducedUntil = now + 1000;
+	}
+	lastSlowWrite = now;
+}
+export function uploadConcurrency() {
+	return Date.now() < reducedUntil || d1OverloadDelay() > 0 ? 4 : 8;
+}

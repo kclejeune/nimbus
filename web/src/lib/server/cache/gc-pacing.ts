@@ -7,7 +7,7 @@ export const GC_WINDOW_MS = 10_000;
 export const GC_SQL_BUDGET_MS = 500;
 export const GC_WRITE_BUDGET_ROWS = 1_000;
 const pacers = new WeakMap<D1Database, GcPacer>();
-export type GcBudget = 'sql' | 'writes' | 'deadline';
+export type GcBudget = 'sql' | 'writes' | 'deadline' | 'pressure';
 
 export const isGcResourceError = isD1Overload;
 
@@ -35,7 +35,17 @@ export class GcPacer {
 	private deferred: GcDeferred | undefined;
 	private tail: Promise<unknown> = Promise.resolve();
 	private workDepth = 0;
-	readonly totals = { sqlMs: 0, rowsRead: 0, rowsWritten: 0, waitMs: 0, statements: 0 };
+	private lastSlow = -Infinity;
+	private pauseUntil = 0;
+	readonly totals = {
+		sqlMs: 0,
+		rowsRead: 0,
+		rowsWritten: 0,
+		waitMs: 0,
+		statements: 0,
+		wallMs: 0,
+		pressureWaitMs: 0
+	};
 
 	constructor(
 		private background = false,
@@ -52,6 +62,8 @@ export class GcPacer {
 		if (recent.reduce((sum, s) => sum + s.written, 0) >= GC_WRITE_BUDGET_ROWS)
 			budgets.push('writes');
 		if (this.background && now >= this.deadline) budgets.push('deadline');
+		if (this.background && this.pauseUntil > now && this.pauseUntil >= this.deadline)
+			budgets.push('pressure');
 		return budgets;
 	}
 
@@ -139,8 +151,20 @@ export class GcPacer {
 				this.totals.waitMs += delay;
 				await sleep(delay);
 			}
+			// Pause only between work units. A GC minute tick should not
+			// abandon its cursor or interrupt the middle of a deletion.
+			const pause = this.pauseUntil - Date.now();
+			if (this.background && !this.workDepth && pause > 0) {
+				if (Date.now() + pause >= this.deadline) this.yield(this.pauseUntil);
+				await sleep(pause);
+				this.totals.pressureWaitMs += pause;
+				this.totals.waitMs += pause;
+				this.checkDeadline();
+			}
 			this.totals.statements += statements;
 			try {
+				const before = Date.now(),
+					beforeSql = this.totals.sqlMs;
 				const value = await op();
 				for (const item of Array.isArray(value) ? value : [value]) {
 					const meta = item?.meta ?? item;
@@ -150,6 +174,12 @@ export class GcPacer {
 					this.totals.sqlMs += ms;
 					this.totals.rowsRead += Number(meta?.rows_read ?? 0);
 					this.totals.rowsWritten += Number(meta?.rows_written ?? 0);
+				}
+				const wall = Date.now() - before;
+				this.totals.wallMs += wall;
+				if (this.background && statements && wall - (this.totals.sqlMs - beforeSql) >= 500) {
+					if (Date.now() - this.lastSlow < 3000) this.pauseUntil = Date.now() + 250;
+					this.lastSlow = Date.now();
 				}
 				return value;
 			} catch (error) {

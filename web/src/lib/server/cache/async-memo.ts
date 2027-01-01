@@ -20,6 +20,9 @@ export class AsyncMemo<V> {
 	) {
 		this.values = new TtlMemo(ttl, capacity);
 	}
+	peek(key: string): V | undefined {
+		return this.values.get(key);
+	}
 	clearPrefix(prefix: string): void {
 		for (const [key, slot] of this.loads) {
 			if (key.startsWith(prefix)) {

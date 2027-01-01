@@ -347,3 +347,29 @@ it('does not admit a waiter whose deadline elapsed behind a live head', async ()
 		vi.useRealTimers();
 	}
 });
+
+it('reduces new upload admissions after repeated slow writes and recovers without evicting holders', async () => {
+	vi.useFakeTimers();
+	try {
+		const { uploadConcurrency, noteWriteLatency } = await import('./d1-pressure');
+		const memory = new MemoryBudget(100, 8, uploadConcurrency);
+		for (let i = 0; i < 5; i++) expect(memory.tryAcquire(1)).toBe(true);
+		noteWriteLatency(600, 550);
+		noteWriteLatency(600, 1);
+		expect(memory.snapshot().maxActive).toBe(8);
+		noteWriteLatency(700, 1);
+		expect(memory.snapshot().maxActive).toBe(8);
+		vi.advanceTimersByTime(2500);
+		noteWriteLatency(2500, 1);
+		expect(memory.snapshot()).toMatchObject({ active: 5, maxActive: 4 });
+		expect(memory.tryAcquire(1)).toBe(false);
+		const next = memory.acquireBounded(1, 10, 2000);
+		await vi.advanceTimersByTimeAsync(999);
+		expect(memory.snapshot().active).toBe(5);
+		await vi.advanceTimersByTimeAsync(101);
+		expect(await next).toBe(true);
+		expect(memory.snapshot()).toMatchObject({ active: 6, maxActive: 8 });
+	} finally {
+		vi.useRealTimers();
+	}
+});

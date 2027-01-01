@@ -206,3 +206,34 @@ it('correlates probe and outcome even when the store latency sample is skipped',
 		)
 	);
 });
+
+it('only treats slow upload writes as admission pressure', async () => {
+	vi.useFakeTimers();
+	try {
+		const { dbBatch } = await import('./db');
+		const { uploadConcurrency } = await import('./d1-pressure');
+		const db = {
+			batch: async () => {
+				vi.advanceTimersByTime(600);
+				return [{ meta: { rows_written: 1, timings: { sql_duration_ms: 1 } } }];
+			}
+		} as unknown as import('@cloudflare/workers-types').D1Database;
+		const run = (path: string) =>
+			observeRequest(
+				new Request('https://cache.test/' + path, { method: 'PUT' }),
+				{} as App.Platform['env'],
+				'gateway',
+				async () => {
+					await dbBatch(db, []);
+					await dbBatch(db, []);
+					return new Response();
+				}
+			);
+		await run('_api/v1/cache-config');
+		expect(uploadConcurrency()).toBe(8);
+		await run('_api/v1/upload-path');
+		expect(uploadConcurrency()).toBe(4);
+	} finally {
+		vi.useRealTimers();
+	}
+});

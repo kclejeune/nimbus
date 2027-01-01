@@ -168,9 +168,9 @@ it('recovers a cold candidate read from the primary while its replica stalls', a
 			waitUntil: (task: Promise<unknown>) => void tasks.push(task)
 		} as ExecutionContext;
 		const reading = serveCandidates(new Request('https://cache.test'), env, 'path', hash, ctx);
-		await vi.advanceTimersByTimeAsync(502);
+		await vi.advanceTimersByTimeAsync(500);
 		expect(sessions).not.toHaveBeenCalledWith('first-primary');
-		await vi.advanceTimersByTimeAsync(1); // 3 ms batch window + 500 ms replica allowance
+		await vi.advanceTimersByTimeAsync(5); // Up to 5 ms collection plus the 500 ms replica allowance
 		const response = await reading;
 		expect(response.status).toBe(200);
 		expect(await response.json()).toEqual([{ id: 1, name: 'test', is_public: 1, priority: 40 }]);

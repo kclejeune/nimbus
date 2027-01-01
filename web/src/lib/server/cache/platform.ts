@@ -152,9 +152,13 @@ export class MemoryBudget {
 	private readonly queue: { deadline: number; lastSeen: number; weight: number }[] = [];
 	constructor(
 		private readonly totalBytes: number,
-		private readonly maxActive: number
+		private readonly maxActive: number,
+		private readonly limit?: () => number
 	) {
 		this.freeBytes = totalBytes;
+	}
+	private activeLimit() {
+		return Math.min(this.maxActive, this.limit?.() ?? this.maxActive);
 	}
 	/** Observations do not expire leases or otherwise change admission. */
 	snapshot() {
@@ -163,14 +167,14 @@ export class MemoryBudget {
 			totalBytes: this.totalBytes,
 			usedBytes: this.totalBytes - this.freeBytes,
 			active: this.active,
-			maxActive: this.maxActive,
+			maxActive: this.activeLimit(),
 			queued: this.queue.filter(
 				(waiter) => waiter.deadline > now && now - waiter.lastSeen < STALE_WAITER_MS
 			).length
 		};
 	}
 	private fits(weight: number): boolean {
-		return this.active < this.maxActive && weight <= this.freeBytes;
+		return this.active < this.activeLimit() && weight <= this.freeBytes;
 	}
 	private take(weight: number): void {
 		this.freeBytes -= weight;
@@ -193,7 +197,7 @@ export class MemoryBudget {
 		for (const ahead of this.queue) {
 			if (ahead === waiter) {
 				return (
-					this.active + countAhead + 1 <= this.maxActive &&
+					this.active + countAhead + 1 <= this.activeLimit() &&
 					bytesAhead + waiter.weight <= this.freeBytes
 				);
 			}

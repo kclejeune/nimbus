@@ -67,7 +67,11 @@ interface Sample {
 		prefetchedChunks?: number;
 	};
 }
+export function inUpload() {
+	return current.getStore()?.upload === true;
+}
 interface RequestContext {
+	upload?: boolean;
 	layer: 'gateway' | 'store';
 	requestId?: string;
 	sample?: Sample;
@@ -304,6 +308,7 @@ export function routeTemplate(request: Request, pathname?: string): string {
 	if (parts[0] === '_upstream_nar') path = '/_upstream_nar/:scope/:file';
 	else if (parts[0] === '_upstream_config') path = '/_upstream_config/:version';
 	else if (parts[0] === '_anonymous_narinfo_v2') path = '/_anonymous_narinfo_v2/:hash';
+	else if (parts[0] === '_visibility') path = '/_visibility/:id';
 	else if (parts[0] === '_meta') path = '/_meta/:kind/:hash';
 	else if (parts[0] === '_touch') path = '/_touch/:cache/:hash';
 	else if (parts[0] === '_manifest') path = '/_manifest/:cache/:hash';
@@ -349,6 +354,7 @@ export async function observeRequest(
 			? 1
 			: readSampleRate(env);
 	const context: RequestContext = {
+		upload: layer === 'gateway' && path.startsWith('/_api/v1/upload-path'),
 		layer,
 		requestId:
 			layer === 'store' ? (request.headers.get(STORE_REQUEST_ID_HEADER) ?? undefined) : undefined

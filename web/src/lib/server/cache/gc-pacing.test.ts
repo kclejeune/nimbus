@@ -220,3 +220,37 @@ it('does not expose withSession on wrapped D1 sessions that lack it', async () =
 		f.sqlite.close();
 	}
 });
+
+it('paces repeated slow background round trips only at a safe boundary', async () => {
+	const pacer = new GcPacer(true);
+	const slow = () =>
+		pacer.run(async () => {
+			vi.advanceTimersByTime(600);
+			return result(1);
+		});
+	await pacer.workUnit(async () => {
+		await slow();
+		await slow();
+		await pacer.run(async () => result(1));
+		expect(pacer.totals.waitMs).toBe(0);
+	});
+	const after = vi.fn(async () => result(1));
+	const next = pacer.run(after);
+	await vi.advanceTimersByTimeAsync(249);
+	expect(after).not.toHaveBeenCalled();
+	await vi.advanceTimersByTimeAsync(1);
+	await next;
+	expect(pacer.totals).toMatchObject({ pressureWaitMs: 250, wallMs: 1200 });
+});
+
+it('reports a pressure yield when the pause would exceed the remaining slice', async () => {
+	const pacer = new GcPacer(true, Date.now() + 1300);
+	for (let i = 0; i < 2; i++)
+		await pacer.run(async () => {
+			vi.advanceTimersByTime(600);
+			return result(1);
+		});
+	const next = vi.fn(async () => result(1));
+	await expect(pacer.run(next)).rejects.toMatchObject({ reason: 'budget', budgets: ['pressure'] });
+	expect(next).not.toHaveBeenCalled();
+});

@@ -373,7 +373,7 @@ async function readStore(
 			? STORE_HEADER_TIMEOUT_MS
 			: path.startsWith('/_anonymous_narinfo_v2/')
 				? STORE_NARINFO_HEADER_TIMEOUT_MS
-				: /^\/_(?:meta|upstream_config|manifest)\//.test(path)
+				: /^\/_(?:meta|visibility|upstream_config|manifest)\//.test(path)
 					? STORE_METADATA_HEADER_TIMEOUT_MS
 					: STORE_HEADER_TIMEOUT_MS;
 	if (!bestEffort && deadlineAt !== undefined) {
